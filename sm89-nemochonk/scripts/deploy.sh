@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Run on a clean, dedicated build host with two idle 48 GB GPUs.
+set -euo pipefail
+umask 077
+profile=$(cd "$(dirname "$0")/.." && pwd)
+export NEMO_STATE=${NEMO_STATE:-"$HOME/.local/share/flare-nemochonk"}
+export CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}
+export PATH="$CUDA_HOME/bin:$PATH"
+export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1}"
+work=${1:?usage: deploy.sh WORK_DIRECTORY}
+mkdir -p "$work"
+work=$(cd "$work" && pwd)
+[[ ! -e "$NEMO_STATE/config.toml" && ! -e "$NEMO_STATE/production" ]] ||
+    { echo 'Existing state detected. Use the individual steps or select a fresh NEMO_STATE.' >&2; exit 1; }
+"$profile/scripts/setup_env.sh" "$work"
+source "$work/venv/bin/activate"
+export PATH="$work/target/release:$PATH"
+"$profile/nemo.sh" init
+hf download mistralai/NemoChonk-Nano-95B-A7B-Preview \
+    --revision 9cd610c3f4de49ebdaed5ca745acee74757713d6 --cache-dir "$NEMO_STATE/hub"
+"$profile/nemo.sh" export
+mapfile -d '' -t cores < <(find "$NEMO_STATE/cores" -name model.safetensors -print0)
+if (( ${#cores[@]} != 1 )); then
+    echo 'Expected one base model.safetensors. Select a core directory and run build_production.sh manually.' >&2
+    exit 1
+fi
+"$profile/scripts/build_production.sh" "$work" "$(dirname "${cores[0]}")" "$NEMO_STATE/production"
+exec "$profile/nemo.sh" run "$NEMO_STATE/production/multiD2/model.safetensors" reserved

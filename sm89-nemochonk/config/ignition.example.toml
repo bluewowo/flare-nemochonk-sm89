@@ -1,0 +1,7 @@
+[paths]
+hub_cache = "/data/nemochonk/hub"
+core_cache = "/data/nemochonk/cores"
+kernel_cache = "/data/nemochonk/kernel-cache"
+
+[prefix_cache]
+memory = "64G"

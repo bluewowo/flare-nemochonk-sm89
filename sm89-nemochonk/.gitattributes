@@ -1,0 +1,4 @@
+# Preserve unified diff context, including space-prefixed blank lines.
+patches/*.patch -text -whitespace
+patches/*.NOTICE -text -whitespace
+kernels/*.diff -text -whitespace

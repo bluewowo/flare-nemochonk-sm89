@@ -1,0 +1,27 @@
+--- a/flashinfer/experimental/b12x/attention/paged/_selected_forward.py
++++ b/flashinfer/experimental/b12x/attention/paged/_selected_forward.py
+@@ -2258,7 +2258,23 @@
+         )
+         softmax.reset()
+ 
+-        tile_count = Int32((self.selection_width + self.tile_n - 1) // self.tile_n)
++        # Only for the TP2 2048-column graph. Check every position so holes
++        # before the last occupied tile cannot cause a premature exit.
++        last_warp = allocator.allocate_tensor(
++            element_type=Int32,layout=cute.make_layout((4,)),byte_alignment=16)
++        last = Int32(0)
++        for off in cutlass.range_constexpr(16):
++            idx = thread + Int32(128*off)
++            pos = selected_positions[row.to(Int64)*Int64(2048)+idx.to(Int64)]
++            last = idx if pos >= Int32(0) else last
++        last = cute.arch.warp_redux_sync(last, "max")
++        if (thread & Int32(31)) == Int32(0):
++            last_warp[thread >> Int32(5)] = last
++        cute.arch.sync_threads()
++        tile_count = Int32(1)
++        for w in cutlass.range_constexpr(4):
++            hi = last_warp[w] // Int32(64) + Int32(1)
++            tile_count = hi if hi > tile_count else tile_count
+         tiles_per_split = (tile_count - split + splits - Int32(1)) // splits
+         self._mma_selected_tile(
+             split,
