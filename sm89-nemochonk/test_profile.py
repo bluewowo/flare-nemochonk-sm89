@@ -63,6 +63,21 @@ class Profile(unittest.TestCase):
             self.assertIn("127.0.0.1", args)
             self.assertIn("8085", args)
 
+    def test_attach_checks_metadata_and_preserves_an_existing_snapshot(self):
+        local = self.root / "snapshot"
+        self.snapshot.rename(local)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.cmd("attach", local)
+        self.assertFalse(self.snapshot.is_symlink())
+        for name in ("params.json", "tekken.json"):
+            (local / name).write_text("{}")
+        self.cmd("attach", local)
+        self.cmd("check")
+        self.assertEqual(self.snapshot.resolve(), local)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.cmd("attach", local)
+        self.assertEqual(self.snapshot.resolve(), local)
+
     def test_refuse_overwrite_and_truncation(self):
         with self.assertRaises(subprocess.CalledProcessError):
             self.cmd("init")

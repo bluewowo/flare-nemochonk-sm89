@@ -13,6 +13,7 @@ out=$(cd "$3" && pwd)
 [[ $(stat -c %d "$core") == "$(stat -c %d "$out")" ]] || { echo 'Use the same filesystem for hard links' >&2; exit 1; }
 source "$work/venv/bin/activate"
 export PYTHONPATH="$work/proto:$here"
+python -c 'import sys; sys.exit(0 if __debug__ else "Disable Python optimization for graph and signing checks")'
 "$here/scripts/compile_kernels.sh" "$work" "$out/kernels"
 for stage in C FADR2 multiD2; do
     python "$here/rebuild.py" "$stage" "$core" "$out/$stage" "$key" "$out/kernels"

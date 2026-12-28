@@ -7,7 +7,12 @@ export NEMO_STATE=${NEMO_STATE:-"$HOME/.local/share/flare-nemochonk"}
 export CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}
 export PATH="$CUDA_HOME/bin:$PATH"
 export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0,1}"
-work=${1:?usage: deploy.sh WORK_DIRECTORY}
+work=${1:?usage: deploy.sh WORK_DIRECTORY [SNAPSHOT_DIRECTORY]}
+[[ $# -le 2 ]] || exit 2
+snapshot=""
+if [[ $# == 2 ]]; then
+    snapshot=$(cd "$2" && pwd -P)
+fi
 mkdir -p "$work"
 work=$(cd "$work" && pwd)
 [[ ! -e "$NEMO_STATE/config.toml" && ! -e "$NEMO_STATE/production" ]] ||
@@ -16,8 +21,12 @@ work=$(cd "$work" && pwd)
 source "$work/venv/bin/activate"
 export PATH="$work/target/release:$PATH"
 "$profile/nemo.sh" init
-hf download mistralai/NemoChonk-Nano-95B-A7B-Preview \
-    --revision 9cd610c3f4de49ebdaed5ca745acee74757713d6 --cache-dir "$NEMO_STATE/hub"
+if [[ -n "$snapshot" ]]; then
+    "$profile/nemo.sh" attach "$snapshot"
+else
+    revision=9cd610c3f4de49ebdaed5ca745acee74757713d6
+    hf download mistralai/NemoChonk-Nano-95B-A7B-Preview --revision "$revision" --cache-dir "$NEMO_STATE/hub"
+fi
 "$profile/nemo.sh" export
 mapfile -d '' -t cores < <(find "$NEMO_STATE/cores" -name model.safetensors -print0)
 if (( ${#cores[@]} != 1 )); then

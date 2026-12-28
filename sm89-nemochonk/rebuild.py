@@ -42,6 +42,8 @@ def write(p, head, offset, body):
 
 
 def build(orig, dest, key, kernels, name):
+    if not __debug__:
+        raise RuntimeError("Disable Python optimization to retain layout and signature checks")
     orig = orig.resolve()
     dest = dest.resolve()
     assert orig != dest and orig not in dest.parents and not dest.exists()

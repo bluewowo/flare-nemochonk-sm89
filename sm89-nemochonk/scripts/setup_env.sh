@@ -5,6 +5,7 @@ work=${1:?usage: setup_env.sh WORK_DIRECTORY}
 mkdir -p "$work"
 work=$(cd "$work" && pwd)
 "$profile/prepare.sh" "$work"
+"$profile/scripts/build_runtime.sh" "$work"
 git -C "$work/flashinfer" submodule update --init --recursive
 if [[ ! -x "$work/venv/bin/python" ]]; then
     uv venv --python 3.12 "$work/venv"
@@ -16,8 +17,7 @@ uv pip install --index-url https://download.pytorch.org/whl/cu132 \
 uv pip install --extra-index-url https://download.pytorch.org/whl/cu132 \
     "$work/inference/heliopause" -e "$work/inference[prepare]" \
     -e "$work/flashinfer[b12x]" -e "$work/recipes"
-cargo build --locked --release --manifest-path "$work/inference/flare-cli/Cargo.toml" \
-    --target-dir "$work/target" --bin flare
+python "$profile/scripts/check_signing.py"
 mkdir -p "$work/proto"
 proto="$work/inference/helios/proto"
 protoc -I "$proto" --python_out="$work/proto" "$proto"/{runtime_core,core}.proto

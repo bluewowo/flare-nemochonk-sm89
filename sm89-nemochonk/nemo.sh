@@ -14,6 +14,7 @@ export CUDA_DEVICE_MAX_CONNECTIONS=32 NCCL_P2P_LEVEL=SYS
 export B12X_PCIE_DMA_HIER4X2=0 B12X_PCIE_DMA_FP8=i8_ring B12X_ONESHOT_HIER4X2_QUANT=0
 export HF_HUB_OFFLINE=1 HF_HUB_CACHE="$state/hub"
 ulimit -Sn 65536
+snapshot="$state/hub/models--mistralai--NemoChonk-Nano-95B-A7B-Preview/snapshots/9cd610c3f4de49ebdaed5ca745acee74757713d6"
 case "${1:-}" in
     init)
         mkdir -p "$state"/{hub,cores,kernel-cache}
@@ -28,8 +29,17 @@ with (root / 'config.toml').open('x') as f:
     print('\n[prefix_cache]\nmemory = "64G"', file=f)
 PY
         ;;
+    attach)
+        source_dir=$(cd "${2:?usage: nemo.sh attach SNAPSHOT_DIRECTORY}" && pwd -P)
+        [[ -s "$cfg" ]] || { echo 'Run nemo.sh init first' >&2; exit 1; }
+        python3 "$here/check_snapshot.py" "$source_dir"
+        [[ -s "$source_dir/tekken.json" && -s "$source_dir/params.json" ]] ||
+            { echo 'Expected the complete snapshot including tekken.json and params.json.' >&2; exit 1; }
+        mkdir -p "$(dirname "$snapshot")"
+        ln -sT -- "$source_dir" "$snapshot"
+        ;;
     check|export)
-        python3 "$here/check_snapshot.py" "$state/hub/models--mistralai--NemoChonk-Nano-95B-A7B-Preview/snapshots/9cd610c3f4de49ebdaed5ca745acee74757713d6"
+        python3 "$here/check_snapshot.py" "$snapshot"
         [[ "$1" == check ]] && exit 0
         [[ -r "$cfg" ]] || { echo 'Run nemo.sh init first' >&2; exit 1; }
         export SM89_PREFILL_FP8_DENSE=1 SM89_PREFILL_FP8_DENSE_MODE=hybrid
@@ -58,5 +68,5 @@ PY
             "${reserve[@]}" --embedding-table-storage ram --kv-cache-limit memory \
             --host 127.0.0.1 --port 8085 --scheduler-policy throughput
         ;;
-    *) echo 'usage: nemo.sh init|check|export|run' >&2; exit 2 ;;
+    *) echo 'usage: nemo.sh init|attach|check|export|run' >&2; exit 2 ;;
 esac

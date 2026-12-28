@@ -12,12 +12,25 @@ This community profile targets two 48 GB Ada cards (SM89, TP2). It includes sour
 
 **复现边界**　线上核心标记为 `C-FADR2-multiD2`。基础导出使用 MXFP8 草稿头。线上单路计算图另有 BF12 主头、NVFP4 草稿头、预填充与长上下文改写。`nemo.sh export` 只生成基础核心。生产流程还需调用 [build_production.sh](scripts/build_production.sh)，该脚本会按指定布局改写、重打包并用本地开发密钥签名。请在专用工作区运行，仅处理自己导出的可信核心和自己构建的内核。
 
+## 选择部署路径
+
+[首页快速部署](../README.md#快速部署)和下文的分步部署二选一。两者都使用 [sources.lock](sources.lock) 中的固定提交和补丁后源码树。请完整克隆仓库，保留 Git 元数据。直接下载 ZIP 可能无法使用本地历史，需要从上游获取基准提交。默认只监听 127.0.0.1 的 8085 端口。公开配方没有主机专用服务、挖矿切换、DUO 向量或本地工具解析补丁。
+
+从空目录部署时，把工作目录和状态目录放在仓库外，分开存放，路径避免空格。使用普通用户，执行 `umask 077`，不要给其他用户读写状态目录。先核实两张显卡空闲和主机可用空间。完整导出要保留原始权重、基础核心、多个重建目录以及编译缓存。主机前缀缓存预算默认 64G，另需给模型和系统保留内存。内存不足时在启动前下调 config.toml 中的 `[prefix_cache]` 的 `memory`，不要把主机缓存容量加到单请求窗口。
+
 ## 1. 准备源码和环境
 
-参考环境为 Python 3.12、CUDA Toolkit 13.2、PyTorch 2.14.1+cu132、torchvision 0.29.1+cu132、Transformers 5.23.0、FlashInfer Python 0.7.3、Triton 3.8.0。需要支持该工具链的驱动、Git、Rust/Cargo、C++ 编译器、CMake、Ninja、pkg-config、Protobuf 编译器、zstd、GNU patch 和 uv。预留足够的主机内存给嵌入表、前缀缓存和导出临时对象，磁盘需同时容纳约 63 GB 检查点、导出权重、源码和构建缓存。
+参考环境为 Python 3.12、CUDA Toolkit 13.2、PyTorch 2.14.1+cu132、torchvision 0.29.1+cu132、Transformers 5.23.0、FlashInfer Python 0.7.3、Triton 3.8.0。需要支持该工具链的驱动、Git、Rust/Cargo、C++ 编译器、CMake、Ninja、pkg-config、Protobuf 编译器、OpenSSL 开发头文件、zstd、GNU patch 和 uv。预留足够的主机内存给嵌入表、前缀缓存和导出临时对象，磁盘需同时容纳约 63 GB 检查点、导出权重、源码和构建缓存。
 
 ```bash
 # 在已克隆的仓库根目录执行
+umask 077
+# Debian / Ubuntu 构建依赖示例，另行安装驱动、CUDA Toolkit、Rust 和 uv
+sudo apt-get install -y build-essential git pkg-config libssl-dev libzstd-dev zstd protobuf-compiler cmake ninja-build nasm patch libibverbs-dev
+pkg-config --modversion openssl
+nvcc --version
+rustc --version
+ulimit -Hn
 cd sm89-nemochonk
 export WORK="$HOME/nemochonk-build"
 export NEMO_STATE="$HOME/.local/share/flare-nemochonk"
@@ -57,7 +70,15 @@ find "$NEMO_STATE/cores" -name model.safetensors
 
 遵守模型仓库的许可证和访问条件。已有相同版本的完整 Hub 缓存时，可在下载前把缓存接到 `$NEMO_STATE/hub`。检查脚本核对索引、张量区间和分片字节数，参考值为 4 个分片、60,861 个索引项。该检查无法发现所有等长内容损坏。导出使用离线模式。`local/nemochonk-nano-sm89` 是本地导出目标名称，源检查点由配方固定。
 
+若已有完整下载目录，优先使用首页的双参数命令。脚本核对权重索引、分片区间、字节数、params.json 与 tekken.json，将本地目录作为符号链接接入指定版本缓存。不会覆盖已有目标。原目录及其链接指向的 blobs 必须始终可读。长度检查无法证明权重版本，使用者需自行核对来源和提交。分步部署时，可在 init 后执行 `./nemo.sh attach /models/NemoChonk-snapshot`。已接入相同版本缓存时无需 attach，确认 `./nemo.sh check` 通过即可跳过 hf download。
+
+### 本地签名与验签
+
+环境安装调用 [check_signing.py](scripts/check_signing.py)。它使用临时目录生成开发发布者，重复初始化确认指纹不变，再用公钥验证测试签名。退出后临时目录自动清理。手动复测用 `python scripts/check_signing.py`。该操作不访问正式私钥。
+
 首次初始化创建 config.toml，已有文件不会被覆盖。Ignition 默认在配置旁创建本地开发密钥和公开验证文件。保留原密钥，勿提交目录、密钥或信任记录。对外分发核心需要另行配置[正式签名](https://github.com/NVIDIA/hyperflare-inference/blob/7af47681272586bf3d106b432e8cfc7f54444a2a/docs/signing.md)。
+
+导出用户独占 `$NEMO_STATE/development-signing-key.pem`。重建时必须使用与基础核心相同的签名者，不能用另一把新密钥替代。仅服务需要完整核心、配置、`development-publisher.json` 和本机核准的 `trust.toml`。迁机先独立核对公钥，再按提示建立信任。私钥丢失时仍可验证原核心，重新制作则需重新导出并用自己的密钥签名。不要提交状态目录、复制他人的信任文件或关闭验签。不要设置 PYTHONOPTIMIZE 或使用 python -O。
 
 ## 3. 从基础核心生成生产核心
 
@@ -106,6 +127,54 @@ curl -fsS http://127.0.0.1:8085/v1/chat/completions \
 | 采样 | 配方默认 temperature 1.0、top_p 1.0、min_p 0.005。以所导出核心的采样范围为准 |
 
 若启动失败，依次核对模块路径、P2P、可用显存、主机内存及锁页限制、签名文件和核心完整性。导出或运行前检查 `ulimit -Hn` 至少为 65536。出现 CUDA 错误或 Xid 时停止压测，保留内核日志和设备编号，先排除设备状态异常，再验证基线。
+
+## 仅升级运行时
+
+适合已从本项目旧版部署、保留完整本地签名核心的用户。只改 Helios 服务端，原导出图和权重不变。下面从更新后的仓库根目录执行，另建工作目录，保留旧二进制。不要在已打旧补丁的目录反复叠加。
+
+```bash
+cd sm89-nemochonk
+export NEMO_STATE="$HOME/.local/share/flare-nemochonk"
+export CORE="$NEMO_STATE/production/multiD2/model.safetensors"
+export WORK="$HOME/nemochonk-runtime-near2"
+export CUDA_VISIBLE_DEVICES=0,1
+./scripts/build_runtime.sh "$WORK"
+export PATH="$WORK/target/release:$PATH"
+command -v flare
+flare inspect "$CORE" --config "$NEMO_STATE/config.toml" \
+  --publisher-keys "$NEMO_STATE/development-publisher.json" \
+  --trust-store "$NEMO_STATE/trust.toml" --json >/dev/null
+```
+
+上述命令不启动第二个服务。检查源码树摘要与 sources.lock 一致。确认旧进程的活动、排队及 HTTP 在途请求都为零，再用 Ctrl+C 或 SIGTERM 停止，确认 GPU 和端口释放，执行 `./nemo.sh run "$CORE" reserved`。在新终端重启也需恢复 NEMO_STATE、CORE、CUDA_VISIBLE_DEVICES 和 PATH。不要只依据 `flare --version` 判断补丁，固定源码的版本号可能为 0.0.0。需要退回时排空、停服，将旧引擎目录置于 PATH 最前，再用相同配置和核心启动。若 inspect 报格式或签名不符，先停在旧版，核对来源和密钥，不能绕过校验。
+
+## 验收缓存和工具调用
+
+服务空闲后，从 sm89-nemochonk 目录在另一个终端执行。默认单路，四路和八路会占用更多 KV。按需要选择，不要在有其他流量时压测。
+
+```bash
+python3 check_cache.py --lanes 1
+python3 check_cache.py --lanes 8
+```
+
+[验收脚本](check_cache.py)按独立材料依次测首次载入、原题重发、换末尾问题和修改正文。输出每批总输入、命中、重算、最慢首个非空思考或正文片段的秒数、编号完全匹配数。前两步询问 alpha，后两步询问 beta，最后一步更换正文中的 beta。先确认答案及 stop 原因，再比较重算量。只改末尾通常比修改正文重算更少。冷启和混合流量分开测，缓存紧张时仍会淘汰。该脚本不强制主机回迁，也不作为 Xid 压力测试。
+
+工具回归要单独测。使用只读测试函数，分别验证普通调用、带引号与反斜杠的数组、流式分片以及多轮结果回填。按调用索引拼接参数，用 JSON 解析后逐值比对，核对 tool_call_id 和最终答案。不要执行模型返回的任意命令。短尾优化不应介入带工具定义的输入。若需排查换批故障，记录驱动、GPU、进程、时间、主机回迁次数、退出码与 `journalctl -k` 中对应的 Xid。退出码 70 表示复制完成状态无法确认，应先检查 GPU 与驱动，避免自动无限重启。
+
+## 公开代码的验证范围
+
+固定源码树已在空工作目录准备并重复校验。Flare CLI 和 Heliopause 已编译，临时开发签名验证通过。用编译出的 CLI 执行 inspect，能读取双卡原版及定制版的签名核心。原始快照接入测试核对了 4 个分片和 60,861 个索引项。没有在公开版本上重新执行 GPU 导出、三阶段改图、八路推理和驱动压力测试全流程。
+
+在 sm89-nemochonk 目录运行以下检查。完整 Helios 测试需要额外的模型模板，参见[仓库测试说明](../AGENTS.md#build-run-and-test)。单元测试不能证明某个驱动版本不会再出现 Xid。
+
+```bash
+python3 -m unittest test_profile
+./prepare.sh "$WORK" inference
+for test in near_cut_reserves_suffix material_admission_preserves_the_chunk_and_adds_a_near_cut host_copy_drain_requires_positive_confirmation; do
+  cargo test --locked --release --manifest-path "$WORK/inference/helios/Cargo.toml" \
+    --features runtime-core,server --target-dir "$WORK/target" --lib "$test" || exit 1
+done
+```
 
 ## 测量方法与结果
 

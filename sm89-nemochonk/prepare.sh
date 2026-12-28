@@ -3,9 +3,12 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 work=${1:?usage: prepare.sh WORK_DIRECTORY}
+scope=${2:-all}
+[[ "$scope" == all || "$scope" == inference ]] || { echo 'Expected all or inference' >&2; exit 2; }
 mkdir -p "$work"
 work=$(cd "$work" && pwd)
 while read -r name project rev expected; do
+    [[ "$scope" == all || "$name" == inference ]] || continue
     dest="$work/$name"
     if [[ ! -e "$dest" ]]; then
         if [[ "$name" == inference ]] && git -C "$here/.." cat-file -e "$rev^{commit}" 2>/dev/null; then

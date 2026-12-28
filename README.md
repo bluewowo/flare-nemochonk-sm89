@@ -6,6 +6,31 @@ A standalone Ada TP2 deployment of [NemoChonk Nano](https://huggingface.co/mistr
 
 [部署手册](sm89-nemochonk/README.md) · [优化原理与验证边界](sm89-nemochonk/OPTIMIZATIONS.md) · [全流程脚本](sm89-nemochonk/scripts/deploy.sh) · [实测数据](sm89-nemochonk/evidence/)
 
+## 快速部署
+
+适用于 Linux、两张各 48 GB 的 SM89 显卡、双向 P2P 和完整 CUDA 工具链。先读[主机依赖与验收](sm89-nemochonk/README.md)。下面的脚本在独立目录准备源码，编译带 **near2 长材料缓存与顺序 DMA 回迁保护** 的 Flare，导出并签名双卡核心，完成计算图重建，最后在本机前台启动。直接在仓库根目录编译只会得到上游基线。
+
+```bash
+git clone https://github.com/bluewowo/flare-nemochonk-sm89.git
+cd flare-nemochonk-sm89
+export CUDA_VISIBLE_DEVICES=0,1
+export WORK="$HOME/nemochonk-build"
+export NEMO_STATE="$HOME/.local/share/flare-nemochonk"
+./sm89-nemochonk/scripts/deploy.sh "$WORK"
+```
+
+- **已有原始权重**　用 `./sm89-nemochonk/scripts/deploy.sh "$WORK" /models/NemoChonk-snapshot` 替换最后一行。须提供[指定版本](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/tree/9cd610c3f4de49ebdaed5ca745acee74757713d6)的完整目录，不能只提供分片。源码和依赖仍需联网或本地缓存。
+- **已有本仓库导出的兼容核心**　按[仅升级运行时](sm89-nemochonk/README.md#仅升级运行时)另编引擎，保留原核心与本机信任记录。无需重导、重签或把私钥复制到推理机。
+- **首次签名**　安装脚本先在临时目录自检。正式导出由本机生成独立密钥。首次启动核对发布者和许可。仓库不提供权重、核心、密钥或信任文件。
+
+## 长材料复用与缓存回迁
+
+同一份长材料只改最后的问题时，near2 在整块缓存点之外尝试保存更靠近末尾的状态，减少重复预填充。工具、图像、多轮和受约束请求沿用原缓存策略。高占用、修改正文或切换任务后仍可能失去命中。
+
+在双卡定制运行时上，八份独立文档合计约 99.4 万 token，首次换题最慢首段从单点的 5.315 秒降至 0.617 秒。两组都已使用顺序 DMA。这个对照衡量换题等待，不代表冷预填充或解码提速。公开配方移植到仓库固定版本，未在该版本完成相同的端到端 GPU 对照。
+
+换批从主机回迁缓存时，运行时在原 CUDA 流上逐项提交复制并检查上下文。无法确认传输结束时阻止缓冲区复用，Linux 进程会以 70 退出。此保护针对回迁中观察到的 Xid 32 风险，不替换驱动，也不保证消除其他原因的 Xid。[原理与故障边界](sm89-nemochonk/OPTIMIZATIONS.md#长材料缓存和顺序回迁) · [复测与回退](sm89-nemochonk/README.md#验收缓存和工具调用)
+
 ## 实测配置
 
 | 生产配置 | 数据 |
@@ -19,6 +44,8 @@ A standalone Ada TP2 deployment of [NemoChonk Nano](https://huggingface.co/mistr
 | 启动 | 127.0.0.1 端口 8085，默认每卡预留 1,110 MiB，可选独占档 |
 
 ## 性能
+
+以下数据来自对应计算图的基准测量，未将 near2 的缓存收益计入冷预填充速度。
 
 ### Prefill · 单路预填充
 
@@ -46,18 +73,6 @@ A standalone Ada TP2 deployment of [NemoChonk Nano](https://huggingface.co/mistr
 | 500K | 193.89 | **210.07** | +8.3% |
 
 每档各一条说明文和代码请求。六条请求的合计解码速度从 199.77 提升到 219.20 token/s，增幅 9.7%。结果受生成内容和投机接受率影响。[查看解码计数和耗时](sm89-nemochonk/evidence/decode.csv)
-
-## 从源码部署
-
-请先阅读[环境和容量要求](sm89-nemochonk/README.md)。以下命令在仓库根目录运行，适用于全新部署。它会下载固定版本的模型，编译引擎与内核，使用两张空闲卡导出，重建三阶段核心，完成图对照后在前台启动。首次运行需交互确认本地发布者和许可。
-
-```bash
-export CUDA_VISIBLE_DEVICES=0,1
-export NEMO_STATE="$HOME/.local/share/flare-nemochonk"
-./sm89-nemochonk/scripts/deploy.sh "$HOME/nemochonk-build"
-```
-
-权重、已签名核心、密钥和其他计算业务均不随仓库分发。普通 24 GB 版 4090 未验证。脚本不会接管已运行的服务。已有模型或构建环境时使用[分步部署](sm89-nemochonk/README.md)，避免重复下载或覆盖。
 
 ## 源码与验证
 

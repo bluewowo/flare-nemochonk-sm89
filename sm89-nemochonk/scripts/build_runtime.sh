@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Recompile the serving binary independently of the GPU export and signing tools.
+set -euo pipefail
+here=$(cd "$(dirname "$0")/.." && pwd)
+work=${1:?usage: build_runtime.sh WORK_DIRECTORY}
+"$here/prepare.sh" "$work" inference
+work=$(cd "$work" && pwd)
+cargo build --locked --release --manifest-path "$work/inference/flare-cli/Cargo.toml" \
+    --target-dir "$work/target" --bin flare
+"$work/target/release/flare" run --help >/dev/null
+printf 'Serving binary: %s\n' "$work/target/release/flare"

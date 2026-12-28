@@ -12,3 +12,10 @@ __pycache__/
 /dist/
 /cufile.log
 /.claude/worktrees/
+
+# Machine-local publisher credentials, trust decisions and prepared artifacts
+*.pem
+development-publisher.json
+trust.toml
+*.safetensors
+*.cubin

@@ -1,5 +1,126 @@
+diff --git a/helios/src/cuda.rs b/helios/src/cuda.rs
+index 627185e816a275c530c99880e583ec0b937f0328..4f5359e18cefde335aaf400ac026105f8e1dc743 100644
+--- a/helios/src/cuda.rs
++++ b/helios/src/cuda.rs
+@@ -978,6 +978,7 @@ impl Stream {
+     /// # Safety
+     /// Every range stays valid and, for host sources, unchanged until the
+     /// stream passes the copy.
++    #[track_caller]
+     pub(crate) unsafe fn copy_batch(
+         &self,
+         destinations: &[u64],
+@@ -988,10 +989,19 @@ impl Stream {
+         if sizes.is_empty() {
+             return Ok(());
+         }
++        let (current, device) = self.driver.current()?;
++        if current != self.context {
++            return Err(Error::execution(ExecutionError::State, format!(
++                "CUDA copy stream owner mismatch on device {device} at {}",std::panic::Location::caller()
++            )));
++        }
++        // Nemo TP2 on R595: route host aliases through the ordered UVA
++        // fallback, keeping the stream, ownership and completion fences.
++        const ORDERED_COPIES: bool = true;
+         // R580 drivers segfault inside `cuMemcpyBatchAsync_v2` when copying from
+         // `cuMemHostGetDevicePointer` into a `cuMemMap` VMM range on a Green Context
+         // stream; route Green Context streams through `cuMemcpyAsync`.
+-        if !self.is_green_ctx
++        if !ORDERED_COPIES && !self.is_green_ctx
+             && let Some(memcpy_batch) = self.driver.memcpy_batch
+         {
+             let attributes = CopyAttributes {
+@@ -1021,9 +1031,14 @@ impl Stream {
+         // individual UVA stream-ordered copies via cuMemcpyAsync, which accepts device
+         // addresses, registered host aliases, and raw cuMemHostAlloc(..., flags=0) pointers.
+         for ((&dst, &src), &size) in destinations.iter().zip(sources.iter()).zip(sizes.iter()) {
+-            self.driver.check("cuMemcpyAsync", unsafe {
++            let status = unsafe {
+                 (self.driver.copy_async)(dst, src, size, self.handle as Handle)
+-            })?;
++            };
++            if status != 0 {
++                eprintln!("CUDA copy failure device={device} site={} entries={} bytes={} status={status}",
++                    std::panic::Location::caller(), sizes.len(), size);
++                return self.driver.check("cuMemcpyAsync",status);
++            }
+         }
+         Ok(())
+     }
+diff --git a/helios/src/offload/transfer.rs b/helios/src/offload/transfer.rs
+index 39ac8a2803bf3ad74196962ed3dd921aa760deaf..fa23a554e9e11c710e4bde7a248e72087166d3bc 100644
+--- a/helios/src/offload/transfer.rs
++++ b/helios/src/offload/transfer.rs
+@@ -365,10 +365,36 @@ fn lower_priority() {
+ 
+ /// Wait for every copy issued on `stream` so far, sleeping on `event` where it
+ /// can be recorded and spinning on the stream otherwise.
+-pub(super) fn drain_stream(stream: &Stream, event: &Event) {
+-    if stream.record(event).is_err() || event.synchronize().is_err() {
+-        let _ = stream.synchronize();
++fn confirmed_drain(event: impl FnOnce() -> bool, stream: impl FnOnce() -> bool) -> bool {
++    event() || stream()
++}
++
++/// A PageCopier reply permits immediate slab reuse, even for a failed job.
++/// Never publish a reply or release a lease after both drain checks failed.
++fn drain_stream(stream: &Stream, event: &Event, gate: Option<&TimedGate<'_>>) {
++    if confirmed_drain(
++        || stream.record(event).is_ok() && event.synchronize().is_ok(),
++        || stream.synchronize().is_ok(),
++    ) {
++        return;
+     }
++    if let Some(gate) = gate {
++        gate.gate().poison("unconfirmed host cache DMA completion");
++    }
++    eprintln!("fatal: host cache DMA completion unconfirmed; stopping before slab reuse");
++    // An undrained stream can still reference registered CPU buffers. No
++    // worker or thread-local destructor may release those buffers on this path.
++    #[cfg(target_os = "linux")]
++    unsafe { libc::_exit(70) }
++    #[cfg(not(target_os = "linux"))]
++    std::process::abort()
++}
++
++#[test]
++fn host_copy_drain_requires_positive_confirmation() {
++    assert!(confirmed_drain(|| true, || panic!("unnecessary fallback")));
++    assert!(confirmed_drain(|| false, || true));
++    assert!(!confirmed_drain(|| false, || false));
+ }
+ 
+ /// Per-worker view of [`super::CopyEngineGate`] that accumulates time spent
+@@ -498,7 +524,7 @@ impl<'a, 'g> GatedCopies<'a, 'g> {
+                 Ok(())
+             })();
+             if result.is_err() {
+-                drain_stream(self.stream, self.event);
++                drain_stream(self.stream, self.event, self.copy_gate);
+             }
+             super::copy_gate::OffloadBatchGuard::release_unless_continuing(
+                 &mut self.lease,
+@@ -534,7 +560,7 @@ impl<'a, 'g> GatedCopies<'a, 'g> {
+ impl Drop for GatedCopies<'_, '_> {
+     fn drop(&mut self) {
+         if self.needs_drain {
+-            drain_stream(self.stream, self.event);
++            drain_stream(self.stream, self.event, self.copy_gate);
+         }
+         self.lease = None;
+     }
+@@ -691,7 +717,7 @@ impl RankWorker {
+     /// Wait for every copy issued so far, sleeping on the blocking event where
+     /// it can be recorded and spinning on the stream otherwise.
+     fn drain(&self) {
+-        drain_stream(&self.stream, &self.event);
++        drain_stream(&self.stream, &self.event, None);
+     }
+ 
+     fn serve(mut self, jobs: Receiver<Job>, replies: Sender<RankReply>) {
 diff --git a/helios/src/runtime_core/mod.rs b/helios/src/runtime_core/mod.rs
-index 89b3d1f..5c1d6e4 100644
+index 89b3d1f98d5afd0e55598d30c5eae75e134cc688..5c1d6e49bd2e1af6ffcf827eb092b2eb79caf2df 100644
 --- a/helios/src/runtime_core/mod.rs
 +++ b/helios/src/runtime_core/mod.rs
 @@ -241,6 +241,27 @@ unsafe fn apply_driver_context_limits(
@@ -271,11 +392,53 @@ index 89b3d1f..5c1d6e4 100644
  }
  
  #[cfg(test)]
+diff --git a/helios/src/scheduler.rs b/helios/src/scheduler.rs
+index e2bd4542710793894e9b385d86beee4b14ef2203..08447b02d316c01943e4bfd32cf8d39bdcff33b6 100644
+--- a/helios/src/scheduler.rs
++++ b/helios/src/scheduler.rs
+@@ -317,6 +317,7 @@ pub struct LiveRequest {
+     pub async_grammar: bool,
+     pub preserve_message_anchor: bool,
+     pub defer_uneconomical_anchor: bool,
++    material_only: bool,
+     pub capture_prompt_endpoint: bool,
+     pub error_code: Option<i64>,
+     prompt_logprobs: bool,
+@@ -2415,6 +2416,11 @@ impl RequestScheduler {
+         Ok(())
+     }
+ 
++    pub(crate) fn mark_material_request(&mut self, handle: RequestHandle) -> Result<()> {
++        self.request_mut(handle)?.material_only = true;
++        Ok(())
++    }
++
+     /// Number of submitted frames awaiting completion across all modalities.
+     pub fn outstanding_frames(&self) -> usize {
+         self.submissions.len()
+@@ -2711,7 +2717,8 @@ impl RequestScheduler {
+         let request = self.request_mut(handle)?;
+         request.preempted = preempted;
+         request.phase = RequestPhase::Finishing;
+-        if request.consumed_tokens <= request.prefix_tokens
++        if (!preempted && request.short_material_tail())
++            || request.consumed_tokens <= request.prefix_tokens
+             || request.error_code.is_some()
+             || request.deferred_prefill
+         {
+@@ -3087,6 +3094,7 @@ impl RequestScheduler {
+             async_grammar: false,
+             preserve_message_anchor: spec.preserve_message_anchor,
+             defer_uneconomical_anchor: false,
++            material_only: false,
+             capture_prompt_endpoint: false,
+             prompt_logprobs: spec.prompt_logprobs,
+             execution_limit: execution_limit as u64,
 diff --git a/helios/src/scheduler/checkpoints.rs b/helios/src/scheduler/checkpoints.rs
-index d800e81..0ea239d 100644
+index d800e81d7d07128bfd1d8a3df01defeff9742e59..b91dc87a5f3319745d9c8087d28ba94a08c001ef 100644
 --- a/helios/src/scheduler/checkpoints.rs
 +++ b/helios/src/scheduler/checkpoints.rs
-@@ -811,6 +811,29 @@ impl<'a> IntervalPrefillPricer<'a> {
+@@ -811,8 +811,74 @@ impl<'a> IntervalPrefillPricer<'a> {
      }
  }
  
@@ -286,6 +449,24 @@ index d800e81..0ea239d 100644
 +    }
 +    let full_chunks = (anchor - start - (chunk / 8).max(1)) / chunk;
 +    Some(start + full_chunks * chunk)
++}
++
++// Align the near cut to a small prefill graph. The original chunk
++// boundary remains a fallback for edits longer than the suffix.
++fn suffix_cut(start: usize, prompt: usize, chunk: usize, capacities: impl Iterator<Item=usize>) -> Option<usize> {
++    let stride = capacities.filter(|&n| n >= 256 && n <= chunk / 8).min()?;
++    let last = prompt.checked_sub(start)?.checked_sub(256)?;
++    Some(start + last / stride * stride)
++}
++
++#[cfg(test)]
++#[test]
++fn near_cut_reserves_suffix() {
++    let cut = |n| suffix_cut(13, n, 8192, [128, 256, 1024, 8192].into_iter());
++    assert_eq!(cut(13 + 32768), Some(13 + 32512));
++    assert_eq!(cut(13 + 32767), Some(13 + 32256));
++    assert_eq!(cut(13), None);
++    assert_eq!(suffix_cut(0, 50000, 8192, [2048,8192].into_iter()), None);
 +}
 +
 +#[cfg(test)]
@@ -303,35 +484,269 @@ index d800e81..0ea239d 100644
 +}
 +
  impl LiveRequest {
++    fn plain_material(&self) -> bool {
++        self.material_only
++            && self.prompt_tokens >= 32768
++            && !self.grammar_constrained
++            && !self.prompt_logprobs
++            && !self.capture_prompt_endpoint
++            && !self.defer_uneconomical_anchor
++            && self.inbound_reused_tokens == 0
++            && self.image_slot.is_none()
++            && self.audio_slot.is_none()
++            && self.prefill_spans.is_empty()
++            && self.conditioned_windows.is_empty()
++            && self.conditioned_inputs_ready
++            && self.conditioned_features.as_ref().is_none_or(Vec::is_empty)
++    }
++
++    pub(super) fn short_material_tail(&self) -> bool {
++        self.plain_material() && self.prefix.is_some()
++            && self.admission_reused_tokens >= 32256
++            && self.prompt_tokens.saturating_sub(self.admission_reused_tokens as usize) <= 512
++    }
++
      pub(super) fn checkpoint_anchor(&self) -> usize {
++        if self.short_material_tail() {
++            return self.admission_reused_tokens as usize;
++        }
          self.message_boundaries
-@@ -1462,6 +1485,24 @@ impl RequestScheduler {
+             .iter()
+             .rev()
+@@ -1223,6 +1289,11 @@ impl RequestScheduler {
+         tests::SELECTIONS.set(tests::SELECTIONS.get() + 1);
+         let mut accounting = request.checkpoints.clone();
+         let start = Self::prefill_cursor(request);
++        if request.short_material_tail() {
++            accounting.cuts.clear();
++            accounting.reserved_ns = 0;
++            return (accounting, false, false);
++        }
+         let is_forced_prompt_endpoint = |cut: &Cut| {
+             request.capture_prompt_endpoint
+                 && cut.role == RetentionRole::Endpoint
+@@ -1462,6 +1533,36 @@ impl RequestScheduler {
          {
              candidates.push((request.prompt_tokens, RetentionRole::Endpoint));
          }
-+        if quote_storage && start == baseline_start && request.prompt_tokens > 32768 {
-+            eprintln!("Lab checkpoint start={start} anchor={raw_anchor} prompt={} boundaries={} spans={} windows={} chunk={:?}",request.prompt_tokens, request.message_boundaries.len(),request.prefill_spans.len(),request.conditioned_windows.len(),catalog.last().map(|c|c.capacity));
-+        }
-+        // A template may put its last boundary before a long final message.
-+        // Quote an optional whole-chunk cut relative to the actual prompt end.
++        // Keep both cuts aligned across partial prefill steps and warm requests.
++        let long_tail_base = if anchor < request.prompt_tokens {
++            baseline_start.max(anchor)
++        } else {
++            baseline_start
++        };
 +        if !request.prompt_logprobs
 +            && !request.message_boundaries.is_empty()
 +            && request.image_slot.is_none()
 +            && request.conditioned_windows.is_empty()
 +            && request.prefill_spans.is_empty()
 +            && let Some(chunk) = catalog.last().map(|entry| entry.capacity)
-+            && let Some(end) = reusable_chunk_end(start, 0, request.prompt_tokens, chunk)
++            && let Some(end) = reusable_chunk_end(long_tail_base, 0, request.prompt_tokens, chunk)
 +            && request.checkpoint_endpoint_eligible(end)
 +            && !request.message_boundaries.iter().any(|&boundary| boundary.abs_diff(end) < chunk / 2)
 +            && end != anchor
 +        {
-+            candidates.push((end, RetentionRole::Message));
++            if end > start {
++                candidates.push((end, RetentionRole::Message));
++            }
++            if request.plain_material()
++                && let Some(near) = suffix_cut(long_tail_base, request.prompt_tokens, chunk,
++                    catalog.iter().map(|entry| entry.capacity))
++                && near > start && near > end && near != anchor
++                && request.checkpoint_endpoint_eligible(near)
++                && !request.message_boundaries.iter().any(|&boundary| boundary.abs_diff(near) < 256)
++            {
++                candidates.push((near, RetentionRole::Message));
++            }
 +        }
          // The interval between accepted cuts is shared by every candidate inside it.
          let mut between: Option<((usize, usize), Option<u64>)> = None;
          for (endpoint, role) in candidates {
+@@ -2059,7 +2160,7 @@ impl RequestScheduler {
+         if self.limits.snapshots == 0 {
+             return Ok(None);
+         }
+-        if request.deferred_prefill {
++        if request.deferred_prefill || request.short_material_tail() {
+             return Ok(None);
+         }
+         if !self.budget_interior_anchor(request)
+@@ -6225,6 +6326,68 @@ mod tests {
+         scheduler.cancel(non_pres_handle).unwrap();
+     }
+ 
++    #[test]
++    fn material_admission_preserves_the_chunk_and_adds_a_near_cut() {
++        let template = super::super::tests::scheduler(1, 128, 16);
++        let caps = [256usize, 512, 1024, 2048, 4096, 6144, 8192];
++        let mut scheduler = RequestScheduler::new(
++            [9; 32],
++            SchedulerLimits {
++                max_sequence_tokens: 1_048_576,
++                prefill_chunk_size: 8192,
++                pages: 8192,
++                snapshots: 16,
++                ..template.limits
++            },
++            template.capabilities.clone(),
++        )
++        .unwrap();
++        scheduler.prefill_graphs(&caps).unwrap();
++        let mut graphs = super::super::tests::duration_graphs(1);
++        graphs.retain(|g| g.kind != GraphKind::Prefill);
++        for cap in caps {
++            graphs.push(crate::execution::GraphDescriptor {
++                grammar_delivery: false,
++                output_bindings: vec![],
++                tuned_bindings: vec![],
++                confidence_width: 0,
++                draft_tokens: 0,
++                packed_token_capacity: 0,
++                name: format!("prefill{cap}"),
++                kind: GraphKind::Prefill,
++                sampling_mode: crate::execution::SamplingMode::General,
++                handle: 1,
++                batch_capacity: 1,
++                token_capacity: cap,
++                prefill_capacity: 0,
++                estimated_duration_ns: 0,
++                input_bindings: vec![],
++            });
++        }
++        scheduler.measured_graph_durations(&graphs).unwrap();
++        linear_costs(&mut scheduler);
++        let mut spec = super::super::tests::spec(496_040, 1);
++        spec.message_boundaries = vec![13];
++        let handle = scheduler.admit(spec).unwrap();
++        let points = |scheduler: &RequestScheduler| {
++            let req = scheduler.request(handle).unwrap();
++            let (selection, _, _) = scheduler.checkpoint_selection(req);
++            selection.cuts.iter().filter(|c| c.role == RetentionRole::Message)
++                .map(|c| c.endpoint).collect::<Vec<_>>()
++        };
++        let far = 13 + 60 * 8192;
++        let near = 13 + (496_040 - 13 - 256) / 256 * 256;
++        assert_eq!(points(&scheduler), vec![far]);
++        scheduler.mark_material_request(handle).unwrap();
++        assert_eq!(points(&scheduler), vec![far, near]);
++        scheduler.request_mut(handle).unwrap().grammar_constrained = true;
++        assert_eq!(points(&scheduler), vec![far]);
++        scheduler.request_mut(handle).unwrap().grammar_constrained = false;
++        scheduler.require_prompt_endpoint_checkpoint(handle).unwrap();
++        assert!(!scheduler.request(handle).unwrap().plain_material());
++        scheduler.cancel(handle).unwrap();
++    }
++
+     #[test]
+     fn non_preserved_continuation_with_reused_prefix_still_budgets_interior_anchor() {
+         let mut scheduler = super::super::tests::scheduler(2, 128, 16);
+diff --git a/helios/src/server/audio.rs b/helios/src/server/audio.rs
+index f8c16c27a48ae870edd4e57d089d49afc5498e4b..41dcadc580cbadbb56b388d8dff5d4885d0c635f 100644
+--- a/helios/src/server/audio.rs
++++ b/helios/src/server/audio.rs
+@@ -1297,6 +1297,7 @@ async fn handle_speech(
+         prompt_logprobs: false,
+         preserve_message_anchor: false,
+         defer_uneconomical_anchor: false,
++        material_only: false,
+     };
+ 
+     let mut generation = runtime.generate(prompt)?;
+@@ -1728,6 +1729,7 @@ mod tests {
+             prompt_logprobs: false,
+             preserve_message_anchor: false,
+             defer_uneconomical_anchor: false,
++            material_only: false,
+         };
+ 
+         // Ordinary non-speech salt borrows without allocation.
+diff --git a/helios/src/server/images.rs b/helios/src/server/images.rs
+index 3eecb08f544d85a813368621eb3550728c254148..03327a29213debad41e632efd097acfcaf87e78a 100644
+--- a/helios/src/server/images.rs
++++ b/helios/src/server/images.rs
+@@ -3899,6 +3899,7 @@ mod tests {
+             prompt_logprobs: false,
+             preserve_message_anchor: false,
+             defer_uneconomical_anchor: false,
++            material_only: false,
+         };
+         let mut text_gens = runtime
+             .generate_many(vec![make_text_prompt(1), make_text_prompt(2)])
+diff --git a/helios/src/server/request.rs b/helios/src/server/request.rs
+index 40e7501641dcdec6383e2fd690074e4c675d59a0..286eb5b802fedb0e96152c8adf6a5ef3d2c7daab 100644
+--- a/helios/src/server/request.rs
++++ b/helios/src/server/request.rs
+@@ -651,6 +651,14 @@ fn prepare_inference_inner(
+             prompt_logprobs: opts.prompt_logprobs.is_some(),
+             preserve_message_anchor,
+             defer_uneconomical_anchor: trailing_message_mutated,
++            material_only: raw.is_none()
++                && !no_output
++                && request.tools.is_empty()
++                && !trailing_message_mutated
++                && normalized.len() == 1 + usize::from(first_is_system)
++                && normalized.last().is_some_and(|msg| msg["role"] == "user")
++                && opts.logprobs.is_none()
++                && opts.prompt_logprobs.is_none(),
+         },
+         output,
+         rendered_prompt: rendered.text,
+diff --git a/helios/src/server/runtime.rs b/helios/src/server/runtime.rs
+index a40566c0ff1eec5349473614b7f484f5eb83ba43..e84b06a8aad9692557af36c2fb022b22009f694e 100644
+--- a/helios/src/server/runtime.rs
++++ b/helios/src/server/runtime.rs
+@@ -60,6 +60,7 @@ pub struct Prompt {
+     /// Defer splitting an observed ephemeral-tail anchor on cached continuations when the
+     /// split overhead exceeds the newly added prefix's marginal prefill duration.
+     pub defer_uneconomical_anchor: bool,
++    pub material_only: bool,
+ }
+ 
+ #[derive(Clone)]
+@@ -4359,6 +4360,9 @@ impl<'a> Worker<'a> {
+             if incoming.fanout_leader.is_some() {
+                 self.scheduler.require_prompt_endpoint_checkpoint(handle)?;
+             }
++            if incoming.prompt.material_only && parked.is_none() && incoming.fanout_leader.is_none() {
++                self.scheduler.mark_material_request(handle)?;
++            }
+             if incoming.prompt.defer_uneconomical_anchor {
+                 self.scheduler.set_defer_uneconomical_anchor(handle)?;
+             }
+@@ -7830,6 +7834,7 @@ mod tests {
+                 tml_guard: None,
+                 preserve_message_anchor: false,
+                 defer_uneconomical_anchor: false,
++                material_only: false,
+             },
+             derived_cache_salt: None,
+             events,
+diff --git a/helios/src/server/runtime/phase_tests.rs b/helios/src/server/runtime/phase_tests.rs
+index 231569bbbd38086671f0d12fef285bba1915675c..fb451a5a542aa5d31c812af487bbf04d5a5864be 100644
+--- a/helios/src/server/runtime/phase_tests.rs
++++ b/helios/src/server/runtime/phase_tests.rs
+@@ -238,6 +238,7 @@ impl Fixture {
+             prompt_logprobs: false,
+             preserve_message_anchor: false,
+             defer_uneconomical_anchor: false,
++            material_only: false,
+             ignore_eos: false,
+             cache_salt: None,
+             grammar: None,
+diff --git a/helios/src/server/runtime/prompt_tests.rs b/helios/src/server/runtime/prompt_tests.rs
+index 22b06537ed0f0ed63e9ccf38225b68b3ef9eb41f..68af39a4a50cfded07ccd0e50cfbc9aae8684be9 100644
+--- a/helios/src/server/runtime/prompt_tests.rs
++++ b/helios/src/server/runtime/prompt_tests.rs
+@@ -55,6 +55,7 @@ fn prompt_prefill_gpu_and_native_costs() {
+                         logprob_token_ids: vec![], prompt_logprobs: scored,
+                         preserve_message_anchor: false,
+                         defer_uneconomical_anchor: false,
++                        material_only: false,
+                     };
+                     runtime.metrics().scheduler_trace.drain(&mut samples);
+                     let started = Instant::now();
 diff --git a/ignition/parameters.py b/ignition/parameters.py
-index 5f6687e..02a23c2 100644
+index 5f6687e39f0efe744102c131b76092ac7560a271..02a23c292d602a08039a42df6d90c52774fa0205 100644
 --- a/ignition/parameters.py
 +++ b/ignition/parameters.py
 @@ -1066,7 +1066,10 @@ class SpeculationParameters(ParameterGroup):
@@ -347,7 +762,7 @@ index 5f6687e..02a23c2 100644
          from ignition.components.capacity import sparse_speculative_widths
  
 diff --git a/ignition/planning.py b/ignition/planning.py
-index 0dd6789..79ad08b 100644
+index 0dd6789e69b035d9ad3cbacb196b2f99008badd1..79ad08bb29aadfc89121c2ad28f5c17bd470e8e6 100644
 --- a/ignition/planning.py
 +++ b/ignition/planning.py
 @@ -38,9 +38,9 @@ MINIMUM_REQUEST_TOKENS = 8192
