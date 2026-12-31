@@ -6,6 +6,10 @@ from pathlib import Path
 
 
 def validate(root):
+    for name in ("params.json", "tekken.json"):
+        metadata = root / name
+        if not metadata.is_file() or not metadata.stat().st_size:
+            raise ValueError(f"Missing or empty snapshot metadata: {name}")
     mapping = json.loads((root / "consolidated.safetensors.index.json").read_bytes())[
         "weight_map"
     ]

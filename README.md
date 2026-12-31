@@ -31,6 +31,7 @@ export NEMO_STATE="$HOME/.local/share/flare-nemochonk"
 ./sm89-nemochonk/scripts/deploy.sh "$WORK"
 ```
 
+- **先检查部署入口**　运行 `./sm89-nemochonk/scripts/deploy.sh --help` 或 `./sm89-nemochonk/nemo.sh --help`。下载权重前可[单独校验服务端补丁](sm89-nemochonk/README.md#运行时源码预检)。服务端与导出工具使用不同的上游提交。
 - **已有原始权重**　用 `./sm89-nemochonk/scripts/deploy.sh "$WORK" /models/NemoChonk-snapshot` 替换最后一行。须提供[指定版本](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/tree/9cd610c3f4de49ebdaed5ca745acee74757713d6)的完整目录，不能只提供分片。源码和依赖仍需联网或本地缓存。
 - **已有本人签名的 multiD2**　按[升级到 LA15](sm89-nemochonk/README.md#从-multid2-升级到-la15)编译内核并重建预填充图。只升级运行时会保留旧图。
 - **再次启动**　恢复上面的环境变量，在仓库根目录执行 `PATH="$WORK/target/release:$PATH" ./sm89-nemochonk/nemo.sh run "$NEMO_STATE/la15/LA15/model.safetensors" reserved`。

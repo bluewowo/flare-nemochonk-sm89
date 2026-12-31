@@ -12,6 +12,26 @@ from check_snapshot import validate
 HERE = Path(__file__).resolve().parent
 
 
+class Deployment(unittest.TestCase):
+    def test_help_without_a_workspace(self):
+        with tempfile.TemporaryDirectory() as folder:
+            state = Path(folder) / "state"
+            for name in ("nemo.sh", "prepare.sh", "scripts/deploy.sh", "scripts/setup_env.sh",
+                         "scripts/build_runtime.sh", "scripts/prepare_runtime.sh"):
+                result = subprocess.run(
+                    [HERE / name, "--help"], cwd=folder, env=dict(os.environ, NEMO_STATE=str(state)),
+                    capture_output=True, text=True, timeout=5, check=True,
+                )
+                self.assertIn(Path(name).name, result.stdout)
+            self.assertFalse(list(Path(folder).iterdir()))
+
+    def test_deployment_inputs(self):
+        for name in ("recipes", "inference", "flashinfer", "runtime-0711"):
+            patch = HERE / "patches" / f"{name}.patch"
+            self.assertTrue(patch.is_file() and not patch.is_symlink() and patch.stat().st_size)
+            subprocess.run(["git", "apply", "--stat", patch], check=True, stdout=subprocess.DEVNULL)
+
+
 class Profile(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -35,6 +55,8 @@ class Profile(unittest.TestCase):
         (self.snapshot / "consolidated.safetensors.index.json").write_text(
             json.dumps({"weight_map": {"a": "part.safetensors"}})
         )
+        for name in ("params.json", "tekken.json"):
+            (self.snapshot / name).write_text("{}")
         self.part = self.snapshot / "part.safetensors"
         header = json.dumps(
             {"a": {"data_offsets": [0, 1], "shape": [1], "dtype": "U8"}}
@@ -66,6 +88,7 @@ class Profile(unittest.TestCase):
     def test_attach_checks_metadata_and_preserves_an_existing_snapshot(self):
         local = self.root / "snapshot"
         self.snapshot.rename(local)
+        (local / "params.json").unlink()
         with self.assertRaises(subprocess.CalledProcessError):
             self.cmd("attach", local)
         self.assertFalse(self.snapshot.is_symlink())
@@ -77,6 +100,13 @@ class Profile(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             self.cmd("attach", local)
         self.assertEqual(self.snapshot.resolve(), local)
+
+    def test_metadata_required_for_check_and_export(self):
+        (self.snapshot / "tekken.json").write_bytes(b"")
+        for action in ("check", "export"):
+            with self.assertRaises(subprocess.CalledProcessError) as error:
+                self.cmd(action)
+            self.assertIn("tekken.json", error.exception.stderr)
 
     def test_refuse_overwrite_and_truncation(self):
         with self.assertRaises(subprocess.CalledProcessError):

@@ -3,6 +3,15 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 state=${NEMO_STATE:-"$HOME/.local/share/flare-nemochonk"}
+usage() {
+    echo 'Usage: nemo.sh init | attach SNAPSHOT_DIRECTORY | check | export | run CORE [reserved|dedicated]'
+    echo 'For a full LA15 deployment use scripts/deploy.sh WORK_DIRECTORY [SNAPSHOT_DIRECTORY].'
+}
+case ${1:-} in
+    --help|-h|help) usage; exit 0 ;;
+    init|attach|check|export|run) ;;
+    *) usage >&2; exit 2 ;;
+esac
 umask 077
 mkdir -p "$state"
 state=$(cd "$state" && pwd)
@@ -33,8 +42,6 @@ PY
         source_dir=$(cd "${2:?usage: nemo.sh attach SNAPSHOT_DIRECTORY}" && pwd -P)
         [[ -s "$cfg" ]] || { echo 'Run nemo.sh init first' >&2; exit 1; }
         python3 "$here/check_snapshot.py" "$source_dir"
-        [[ -s "$source_dir/tekken.json" && -s "$source_dir/params.json" ]] ||
-            { echo 'Expected the complete snapshot including tekken.json and params.json.' >&2; exit 1; }
         mkdir -p "$(dirname "$snapshot")"
         ln -sT -- "$source_dir" "$snapshot"
         ;;
@@ -68,5 +75,4 @@ PY
             "${reserve[@]}" --embedding-table-storage ram --kv-cache-limit memory \
             --host 127.0.0.1 --port 8085 --scheduler-policy throughput
         ;;
-    *) echo 'usage: nemo.sh init|attach|check|export|run' >&2; exit 2 ;;
 esac

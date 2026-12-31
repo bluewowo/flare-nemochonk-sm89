@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 # Run on a clean, dedicated build host with two idle 48 GB GPUs.
 set -euo pipefail
+case ${1:-} in
+    --help|-h|help)
+        echo 'Usage: deploy.sh WORK_DIRECTORY [SNAPSHOT_DIRECTORY]'
+        echo 'Build and sign LA15, then serve on two GPUs. Use a fresh NEMO_STATE.'
+        exit 0 ;;
+esac
 umask 077
 profile=$(cd "$(dirname "$0")/.." && pwd)
 export NEMO_STATE=${NEMO_STATE:-"$HOME/.local/share/flare-nemochonk"}

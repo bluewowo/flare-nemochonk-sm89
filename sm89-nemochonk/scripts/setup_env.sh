@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 profile=$(cd "$(dirname "$0")/.." && pwd)
+case ${1:-} in
+    --help|-h|help) echo 'Usage: setup_env.sh WORK_DIRECTORY'; exit 0 ;;
+esac
 work=${1:?usage: setup_env.sh WORK_DIRECTORY}
 mkdir -p "$work"
 work=$(cd "$work" && pwd)

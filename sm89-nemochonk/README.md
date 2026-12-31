@@ -18,6 +18,21 @@ This community profile targets two 48 GB Ada cards (SM89, TP2). It includes sour
 
 从空目录部署时，把工作目录和状态目录放在仓库外，分开存放，路径避免空格。使用普通用户，执行 `umask 077`，不要给其他用户读写状态目录。先核实两张显卡空闲和主机可用空间。完整导出要保留原始权重、基础核心、多个重建目录以及编译缓存。主机前缀缓存预算默认 64G，另需给模型和系统保留内存。内存不足时在启动前下调 config.toml 中的 `[prefix_cache]` 的 `memory`，不要把主机缓存容量加到单请求窗口。
 
+## 运行时源码预检
+
+在已克隆的仓库根目录执行。帮助命令不初始化状态目录。预检需要 Bash、Git 和上游网络，无需 GPU、模型权重或签名密钥。
+
+```bash
+./sm89-nemochonk/scripts/deploy.sh --help
+./sm89-nemochonk/nemo.sh --help
+probe=$(mktemp -d)
+./sm89-nemochonk/scripts/prepare_runtime.sh "$probe/runtime" &&
+  ./sm89-nemochonk/scripts/prepare_runtime.sh "$probe/runtime" &&
+  git -C "$probe/runtime" write-tree
+```
+
+两次分别核对空目录和已准备的目录。结果应与[准备脚本](scripts/prepare_runtime.sh)中的 `expected` 一致。即使目录已经打过补丁，脚本也会在临时 Git 索引中从固定提交重新应用 `runtime-0711.patch`。导出源码的 `prepare.sh` 对三组补丁分别做相同检查。缺件、源码改动或目录版本不符时保留现场，先核对仓库版本及补丁，再用新目录复查。预检不编译引擎，验证后可移除本次新建的临时目录。
+
 ## 1. 准备源码和环境
 
 参考环境为 Python 3.12、CUDA Toolkit 13.2、PyTorch 2.14.1+cu132、torchvision 0.29.1+cu132、Transformers 5.23.0、FlashInfer Python 0.7.3、Triton 3.8.0。需要支持该工具链的驱动、Git、Rust/Cargo、C++ 编译器、CMake、Ninja、pkg-config、Protobuf 编译器、OpenSSL 开发头文件、zstd、GNU patch 和 uv。预留足够的主机内存给嵌入表、前缀缓存和导出临时对象，磁盘需同时容纳约 63 GB 检查点、导出权重、源码和构建缓存。
@@ -63,8 +78,8 @@ flare run --help
 ./nemo.sh init
 hf download mistralai/NemoChonk-Nano-95B-A7B-Preview \
     --revision 9cd610c3f4de49ebdaed5ca745acee74757713d6 --cache-dir "$NEMO_STATE/hub"
-./nemo.sh check
-./nemo.sh export
+# 检查索引、分片长度及非空的 params.json 和 tekken.json
+./nemo.sh check && ./nemo.sh export
 find "$NEMO_STATE/cores" -name model.safetensors
 ```
 
@@ -153,13 +168,13 @@ curl -fsS http://127.0.0.1:8085/v1/chat/completions \
 
 ## 仅升级运行时
 
-适合已从本项目旧版部署、保留完整本地签名核心的用户。只改 Helios 服务端，原导出图和权重不变。下面从更新后的仓库根目录执行，另建工作目录，保留旧二进制。不要在已打旧补丁的目录反复叠加。
+保持已签名核心、图和权重不变时，可在独立目录编译服务端。以下命令从更新后的仓库根目录执行，示例使用 LA15。仍在使用 multiD2 时，将 `CORE` 那一行替换成 `export CORE="$NEMO_STATE/production/multiD2/model.safetensors"`。要改变图布局，请改走[从 multiD2 升级到 LA15](#从-multid2-升级到-la15)。保留旧二进制和原核心供回退。
 
 ```bash
 cd sm89-nemochonk
 export NEMO_STATE="$HOME/.local/share/flare-nemochonk"
-export CORE="$NEMO_STATE/production/multiD2/model.safetensors"
-export WORK="$HOME/nemochonk-runtime-near2"
+export CORE="$NEMO_STATE/la15/LA15/model.safetensors"
+export WORK="$HOME/nemochonk-runtime-la15"
 export CUDA_VISIBLE_DEVICES=0,1
 ./scripts/build_runtime.sh "$WORK"
 export PATH="$WORK/target/release:$PATH"
