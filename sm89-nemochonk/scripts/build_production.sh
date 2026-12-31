@@ -7,12 +7,12 @@ work=$(cd "${1:?usage: build_production.sh WORK_DIRECTORY BASE_CORE_DIRECTORY NE
 core=$(cd "${2:?missing base core directory}" && pwd)
 state=${NEMO_STATE:-"$HOME/.local/share/flare-nemochonk"}
 key="$state/development-signing-key.pem"
-[[ -s "$key" && -s "$core/model.safetensors" ]] || { echo 'Local signing key or base core missing' >&2; exit 1; }
+[[ -f "$key" && ! -L "$key" && -O "$key" && $(stat -c %a "$key") == 600 && -s "$core/model.safetensors" ]] || { echo 'Expected a private local signing key (0600) and complete base core' >&2; exit 1; }
 mkdir "${3:?missing output directory}"
 out=$(cd "$3" && pwd)
 [[ $(stat -c %d "$core") == "$(stat -c %d "$out")" ]] || { echo 'Use the same filesystem for hard links' >&2; exit 1; }
 source "$work/venv/bin/activate"
-export PYTHONPATH="$work/proto:$here"
+export PYTHONPATH="$work/proto:$work/inference:$here"
 python -c 'import sys; sys.exit(0 if __debug__ else "Disable Python optimization for graph and signing checks")'
 "$here/scripts/compile_kernels.sh" "$work" "$out/kernels"
 for stage in C FADR2 multiD2; do

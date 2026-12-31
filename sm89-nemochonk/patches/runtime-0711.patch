@@ -1,0 +1,1409 @@
+diff --git a/flare-cli/Cargo.lock b/flare-cli/Cargo.lock
+index 828651a..4c31206 100644
+--- a/flare-cli/Cargo.lock
++++ b/flare-cli/Cargo.lock
+@@ -1024,7 +1024,7 @@ dependencies = [
+ 
+ [[package]]
+ name = "flare-cli"
+-version = "0.0.0"
++version = "0.7.11"
+ dependencies = [
+  "clap",
+  "flare",
+diff --git a/flare-cli/Cargo.toml b/flare-cli/Cargo.toml
+index 3f1232b..7f30674 100644
+--- a/flare-cli/Cargo.toml
++++ b/flare-cli/Cargo.toml
+@@ -1,6 +1,6 @@
+ [package]
+ name = "flare-cli"
+-version = "0.0.0"
++version = "0.7.11"
+ license = "Apache-2.0"
+ edition = "2024"
+ rust-version = "1.88"
+diff --git a/helios/src/cuda.rs b/helios/src/cuda.rs
+index 1333f34..8186f60 100644
+--- a/helios/src/cuda.rs
++++ b/helios/src/cuda.rs
+@@ -968,6 +968,7 @@ impl Stream {
+     /// # Safety
+     /// Every range stays valid and, for host sources, unchanged until the
+     /// stream passes the copy.
++    #[track_caller]
+     pub(crate) unsafe fn copy_batch(
+         &self,
+         destinations: &[u64],
+@@ -978,10 +979,19 @@ impl Stream {
+         if sizes.is_empty() {
+             return Ok(());
+         }
++        let (current, device) = self.driver.current()?;
++        if current != self.context {
++            return Err(Error::execution(ExecutionError::State, format!(
++                "CUDA copy stream owner mismatch on device {device} at {}",std::panic::Location::caller()
++            )));
++        }
++        // Nemo TP2 on R595: route host aliases through the ordered UVA
++        // fallback, keeping the stream, ownership and completion fences.
++        const ORDERED_COPIES: bool = true;
+         // R580 drivers segfault inside `cuMemcpyBatchAsync_v2` when copying from
+         // `cuMemHostGetDevicePointer` into a `cuMemMap` VMM range on a Green Context
+         // stream; route Green Context streams through `cuMemcpyAsync`.
+-        if !self.is_green_ctx
++        if !ORDERED_COPIES && !self.is_green_ctx
+             && let Some(memcpy_batch) = self.driver.memcpy_batch
+         {
+             let attributes = CopyAttributes {
+@@ -1011,9 +1021,14 @@ impl Stream {
+         // individual UVA stream-ordered copies via cuMemcpyAsync, which accepts device
+         // addresses, registered host aliases, and raw cuMemHostAlloc(..., flags=0) pointers.
+         for ((&dst, &src), &size) in destinations.iter().zip(sources.iter()).zip(sizes.iter()) {
+-            self.driver.check("cuMemcpyAsync", unsafe {
++            let status = unsafe {
+                 (self.driver.copy_async)(dst, src, size, self.handle as Handle)
+-            })?;
++            };
++            if status != 0 {
++                eprintln!("CUDA copy failure device={device} site={} entries={} bytes={} status={status}",
++                    std::panic::Location::caller(), sizes.len(), size);
++                return self.driver.check("cuMemcpyAsync",status);
++            }
+         }
+         Ok(())
+     }
+@@ -1032,6 +1047,12 @@ impl Stream {
+         self.allocate_host(nbytes, 3)
+     }
+ 
++    /// Allocate a mapped wait word under the CUDA context which will wait on it.
++    pub(crate) fn mapped_host_buffer_on(&self, context: usize, nbytes: usize) -> Result<PinnedHost> {
++        // SAFETY: NativeModel releases grammar buffers before destroying any local rank context.
++        unsafe { self.driver.with_context(context, || self.mapped_host_buffer(nbytes)) }
++    }
++
+     fn allocate_host(&self, nbytes: usize, flags: u32) -> Result<PinnedHost> {
+         let mut ctx: Handle = std::ptr::null_mut();
+         self.driver
+@@ -1638,6 +1659,10 @@ pub(crate) struct PinnedHost {
+ }
+ 
+ impl PinnedHost {
++    pub(crate) fn owner_context(&self) -> usize {
++        self.context
++    }
++
+     pub(crate) fn address(&self) -> usize {
+         self.handle
+     }
+diff --git a/helios/src/grammar_delivery.rs b/helios/src/grammar_delivery.rs
+index 908098e..bc0bbf6 100644
+--- a/helios/src/grammar_delivery.rs
++++ b/helios/src/grammar_delivery.rs
+@@ -865,7 +865,8 @@ fn evaluate_frame_lanes(
+ struct Staging {
+     row_mask_index: PinnedHost,
+     masks: PinnedHost,
+-    ready: PinnedHost,
++    // The payload is shared. Each local rank waits on a different allocation.
++    ready: Vec<PinnedHost>,
+ }
+ 
+ // SAFETY: `Staging` holds pinned CUDA host buffers whose lifetime is bounded by `Shared`
+@@ -873,6 +874,36 @@ struct Staging {
+ unsafe impl Send for Staging {}
+ unsafe impl Sync for Staging {}
+ 
++impl Staging {
++    fn ready_words(&self) -> impl Iterator<Item = &AtomicU32> + Clone {
++        self.ready.iter().map(|word| {
++            // SAFETY: every word is an aligned 4-byte pinned allocation. No mutable
++            // byte views exist after initialization and the controller owns the frame.
++            unsafe { &*(word.address() as *const AtomicU32) }
++        })
++    }
++}
++
++fn publish_generation<'a>(words: impl Iterator<Item = &'a AtomicU32>, generation: u32) {
++    std::sync::atomic::fence(Ordering::Release);
++    for word in words {
++        word.store(generation, Ordering::Release);
++    }
++}
++
++fn release_generation<'a>(
++    words: impl Iterator<Item = &'a AtomicU32> + Clone,
++    generation: u32,
++    fail_closed: impl FnOnce(),
++) {
++    // The grammar worker or frame lock serializes publication. Once a rank has
++    // been released it can be reading the masks by DMA. Never rewrite them.
++    if !words.clone().any(|w| w.load(Ordering::Acquire) == generation) {
++        fail_closed();
++    }
++    publish_generation(words, generation);
++}
++
+ #[derive(Default)]
+ struct FrameState {
+     sequence: u64,
+@@ -1247,10 +1278,10 @@ impl Drop for Controller {
+ 
+ fn allocate_staging_buffers(
+     descriptor: &Descriptor,
+-    context: usize,
++    contexts: &[usize],
+     device: i32,
+ ) -> Result<(Arc<[Staging; STAGING_FRAMES]>, PinnedHost)> {
+-    let stream = Stream::open(context, device)?;
++    let stream = Stream::open(contexts[0], device)?;
+     let index_bytes = descriptor.row_mask_index_bytes().unwrap();
+     let masks_bytes = descriptor.masks_bytes().unwrap();
+     let make_staging = || -> Result<Staging> {
+@@ -1260,8 +1291,18 @@ fn allocate_staging_buffers(
+         }
+         let mut masks = stream.mapped_host_buffer(masks_bytes)?;
+         masks.bytes_mut().fill(0xff);
+-        let mut ready = stream.mapped_host_buffer(size_of::<u32>())?;
+-        ready.bytes_mut().fill(0);
++        let mut ready = Vec::with_capacity(contexts.len());
++        for &context in contexts {
++            let mut word = stream.mapped_host_buffer_on(context, size_of::<u32>())?;
++            if word.owner_context() != context {
++                return Err(Error::execution(
++                    ExecutionError::State,
++                    "grammar ready word belongs to a different CUDA context",
++                ));
++            }
++            word.bytes_mut().fill(0);
++            ready.push(word);
++        }
+         Ok(Staging {
+             row_mask_index,
+             masks,
+@@ -1302,7 +1343,7 @@ impl Controller {
+         completion_token_capacity: usize,
+         world: usize,
+         is_peer: bool,
+-        cuda: Option<(usize, i32)>,
++        cuda: Option<(&[usize], i32)>,
+         worker_name: Option<&'static str>,
+     ) -> Result<Arc<Self>> {
+         if !(1..=16).contains(&world) {
+@@ -1313,9 +1354,15 @@ impl Controller {
+         }
+         descriptor.validate(request_capacity, completion_token_capacity)?;
+         let (staging, unconstrained_index) = match cuda {
+-            Some((context, device)) => {
++            Some((contexts, device)) => {
++                if contexts.len() != world || contexts.contains(&0) {
++                    return Err(Error::execution(
++                        ExecutionError::Manifest,
++                        "grammar delivery requires one live CUDA context per local rank",
++                    ));
++                }
+                 let (staging, unconstrained_index) =
+-                    allocate_staging_buffers(&descriptor, context, device)?;
++                    allocate_staging_buffers(&descriptor, contexts, device)?;
+                 (Some(staging), Some(unconstrained_index))
+             }
+             None => (None, None),
+@@ -1384,14 +1431,32 @@ impl Controller {
+         world: usize,
+         context: usize,
+         device: i32,
++    ) -> Result<Arc<Self>> {
++        // Compatibility for single-context callers. Native TP supplies all contexts.
++        let contexts = [context; 16];
++        Self::new_with_contexts(
++            descriptor,
++            request_capacity,
++            completion_token_capacity,
++            contexts.get(..world).unwrap_or_default(),
++            device,
++        )
++    }
++
++    pub(crate) fn new_with_contexts(
++        descriptor: Descriptor,
++        request_capacity: usize,
++        completion_token_capacity: usize,
++        contexts: &[usize],
++        device: i32,
+     ) -> Result<Arc<Self>> {
+         Self::build(
+             descriptor,
+             request_capacity,
+             completion_token_capacity,
+-            world,
++            contexts.len(),
+             false,
+-            Some((context, device)),
++            Some((contexts, device)),
+             Some("flare-grammar"),
+         )
+     }
+@@ -1411,7 +1476,7 @@ impl Controller {
+             completion_token_capacity,
+             1,
+             true,
+-            Some((context, device)),
++            Some((&[context], device)),
+             None,
+         )
+     }
+@@ -1828,10 +1893,7 @@ impl Controller {
+         }
+         if let Some(staging_frames) = self.staging.as_ref() {
+             let staging = &staging_frames[frame];
+-            let flag_ptr = staging.ready.address() as *const AtomicU32;
+-            // SAFETY: `staging.ready` is a 4-byte aligned mapped-host allocation owned by
+-            // `self` and serialized with `cancel()` by `self.frames`.
+-            if unsafe { &*flag_ptr }.load(Ordering::Acquire) == state.generation {
++            if staging.ready_words().any(|w| w.load(Ordering::Acquire) == state.generation) {
+                 return Err(Error::execution(
+                     ExecutionError::State,
+                     "replicated grammar masks delivered to an already-ready peer staging frame",
+@@ -1958,12 +2020,9 @@ fn release_frame_if_unready(
+     dma_rows: usize,
+     generation: u32,
+ ) {
+-    let flag_ptr = staging.ready.address() as *const AtomicU32;
+-    // SAFETY: `staging.ready` is a 4-byte aligned mapped-host allocation owned by `Controller`.
+-    if unsafe { &*flag_ptr }.load(Ordering::Acquire) != generation {
++    release_generation(staging.ready_words(), generation, || {
+         write_fail_closed_staging(staging, descriptor, dma_rows);
+-        publish_staging_ready(staging, generation);
+-    }
++    });
+ }
+ 
+ fn release_active_unready_frames(
+@@ -2077,11 +2136,7 @@ fn run_grammar_worker(
+ }
+ 
+ fn publish_staging_ready(staging: &Staging, generation: u32) {
+-    std::sync::atomic::fence(Ordering::Release);
+-    let flag_ptr = staging.ready.address() as *const AtomicU32;
+-    // SAFETY: `staging.ready` is a 4-byte aligned mapped-host allocation owned by `Shared`
+-    // for the full worker lifetime.
+-    unsafe { &*flag_ptr }.store(generation, Ordering::Release);
++    publish_generation(staging.ready_words(), generation);
+ }
+ 
+ fn write_fail_closed_staging(staging: &Staging, descriptor: &Descriptor, dma_rows: usize) {
+@@ -2358,7 +2413,16 @@ impl Transfers {
+         let mut mapped_index = [0usize; STAGING_FRAMES];
+         let mut mapped_masks = [0usize; STAGING_FRAMES];
+         for (frame, staging) in staging_frames.iter().enumerate() {
+-            flags[frame] = stream.mapped_address(&staging.ready)?;
++            let word = staging.ready.get(binding.rank).ok_or_else(|| {
++                Error::execution(ExecutionError::Manifest, "missing grammar ready word for rank")
++            })?;
++            if word.owner_context() != manifest.context {
++                return Err(Error::execution(
++                    ExecutionError::Manifest,
++                    "grammar ready word does not belong to the waiting rank",
++                ));
++            }
++            flags[frame] = stream.mapped_address(word)?;
+             if map_data {
+                 mapped_index[frame] = stream.mapped_address(&staging.row_mask_index)?;
+                 mapped_masks[frame] = stream.mapped_address(&staging.masks)?;
+@@ -2478,7 +2542,7 @@ impl Transfers {
+         }
+ 
+         // Only rank zero of the coordinator group dispatches `ProcessFrame` to `flare-grammar`.
+-        // Local TP peers share the same staging frame and readiness flag; remote multi-host peers
++        // Local TP peers share masks but use separate ready words; remote multi-host peers
+         // wait for replicated masks delivered via `deliver_replicated`.
+         if !self.binding.controller.is_peer() && self.binding.rank == 0 {
+             let job = FrameJob {
+@@ -2753,6 +2817,31 @@ mod kani_proofs {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn rank_words_publish_and_cancel_both_frame_parities() {
++        for world in [1, 2, 4, 8, 16] {
++            let frames = [(); 2].map(|_| (0..world).map(|_| AtomicU32::new(0)).collect::<Vec<_>>());
++            for generation in 1..=64 {
++                let words = &frames[generation as usize % 2];
++                let mut cleared = 0;
++                if generation % 3 == 0 {
++                    publish_generation(words.iter(), generation);
++                }
++                release_generation(words.iter(), generation, || cleared += 1);
++                assert_eq!(cleared, usize::from(generation % 3 != 0));
++                assert!(words.iter().all(|w| w.load(Ordering::Acquire) == generation));
++                release_generation(words.iter(), generation, || panic!("duplicate cancellation"));
++            }
++        }
++    }
++
++    #[test]
++    fn rank_cancel_does_not_overwrite_masks_after_first_release() {
++        let words = [AtomicU32::new(9), AtomicU32::new(8)];
++        release_generation(words.iter(), 9, || panic!("in-flight DMA"));
++        assert_eq!(words[1].load(Ordering::Acquire), 9);
++    }
++
+     struct DeterministicSequenceEvaluator {
+         allowed_sequence: Vec<u32>,
+         pos: usize,
+@@ -4903,15 +4992,18 @@ mod cuda_tests {
+             commit_token_capacity: commit_cap,
+             readiness_interval: None,
+         };
+-        let controller = Controller::new_with_world(
+-            desc,
+-            req_cap,
+-            commit_cap,
+-            2,
+-            rank0.context as usize,
+-            rank0.device,
++        let contexts = [rank0.context as usize, rank1.context as usize];
++        let controller = Controller::new_with_contexts(
++            desc, req_cap, commit_cap, &contexts, rank0.device,
+         )
+         .unwrap();
++        for frame in controller.staging.as_ref().unwrap().iter() {
++            assert_eq!(frame.ready.len(), 2);
++            assert_ne!(frame.ready[0].address(), frame.ready[1].address());
++            for (word, &owner) in frame.ready.iter().zip(&contexts) {
++                assert_eq!(word.owner_context(), owner);
++            }
++        }
+         rank0.manifest.grammar_delivery = Some(Binding {
+             controller: Arc::clone(&controller),
+             rank: 0,
+diff --git a/helios/src/model/tests.rs b/helios/src/model/tests.rs
+index 5923237..2ebd24a 100644
+--- a/helios/src/model/tests.rs
++++ b/helios/src/model/tests.rs
+@@ -4053,6 +4053,9 @@ fn prefill_only_validation_rejects_contradictory_budget_and_logprobs_combination
+             prefill_only,
+             preserve_message_anchor: false,
+             defer_uneconomical_anchor: false,
++            material_only: false,
++            tool_reply: false,
++            tool_material: false,
+             cache_write_policy: Default::default(),
+         }
+     };
+diff --git a/helios/src/offload/transfer.rs b/helios/src/offload/transfer.rs
+index 3791d3f..95e2892 100644
+--- a/helios/src/offload/transfer.rs
++++ b/helios/src/offload/transfer.rs
+@@ -365,10 +365,36 @@ fn lower_priority() {
+ 
+ /// Wait for every copy issued on `stream` so far, sleeping on `event` where it
+ /// can be recorded and spinning on the stream otherwise.
+-pub(super) fn drain_stream(stream: &Stream, event: &Event) {
+-    if stream.record(event).is_err() || event.synchronize().is_err() {
+-        let _ = stream.synchronize();
++fn confirmed_drain(event: impl FnOnce() -> bool, stream: impl FnOnce() -> bool) -> bool {
++    event() || stream()
++}
++
++/// A PageCopier reply permits immediate slab reuse, even for a failed job.
++/// Never publish a reply or release a lease after both drain checks failed.
++fn drain_stream(stream: &Stream, event: &Event, gate: Option<&TimedGate<'_>>) {
++    if confirmed_drain(
++        || stream.record(event).is_ok() && event.synchronize().is_ok(),
++        || stream.synchronize().is_ok(),
++    ) {
++        return;
+     }
++    if let Some(gate) = gate {
++        gate.gate().poison("unconfirmed host cache DMA completion");
++    }
++    eprintln!("fatal: host cache DMA completion unconfirmed; stopping before slab reuse");
++    // An undrained stream can still reference registered CPU buffers. No
++    // worker or thread-local destructor may release those buffers on this path.
++    #[cfg(target_os = "linux")]
++    unsafe { libc::_exit(70) }
++    #[cfg(not(target_os = "linux"))]
++    std::process::abort()
++}
++
++#[test]
++fn host_copy_drain_requires_positive_confirmation() {
++    assert!(confirmed_drain(|| true, || panic!("unnecessary fallback")));
++    assert!(confirmed_drain(|| false, || true));
++    assert!(!confirmed_drain(|| false, || false));
+ }
+ 
+ /// Per-worker view of [`super::CopyEngineGate`] that accumulates time spent
+@@ -498,7 +524,7 @@ impl<'a, 'g> GatedCopies<'a, 'g> {
+                 Ok(())
+             })();
+             if result.is_err() {
+-                drain_stream(self.stream, self.event);
++                drain_stream(self.stream, self.event, self.copy_gate);
+             }
+             super::copy_gate::OffloadBatchGuard::release_unless_continuing(
+                 &mut self.lease,
+@@ -534,7 +560,7 @@ impl<'a, 'g> GatedCopies<'a, 'g> {
+ impl Drop for GatedCopies<'_, '_> {
+     fn drop(&mut self) {
+         if self.needs_drain {
+-            drain_stream(self.stream, self.event);
++            drain_stream(self.stream, self.event, self.copy_gate);
+         }
+         self.lease = None;
+     }
+@@ -691,7 +717,7 @@ impl RankWorker {
+     /// Wait for every copy issued so far, sleeping on the blocking event where
+     /// it can be recorded and spinning on the stream otherwise.
+     fn drain(&self) {
+-        drain_stream(&self.stream, &self.event);
++        drain_stream(&self.stream, &self.event, None);
+     }
+ 
+     fn serve(mut self, jobs: Receiver<Job>, replies: Sender<RankReply>) {
+diff --git a/helios/src/output.rs b/helios/src/output.rs
+index 333e4bf..b22a805 100644
+--- a/helios/src/output.rs
++++ b/helios/src/output.rs
+@@ -15,6 +15,8 @@ mod minimax_xml;
+ #[cfg(feature = "server")]
+ pub(crate) mod delimited_args;
+ #[cfg(feature = "server")]
++pub(crate) mod search;
++#[cfg(feature = "server")]
+ pub mod chatml;
+ #[cfg(feature = "server")]
+ mod pipeline;
+diff --git a/helios/src/output/delimited_args.rs b/helios/src/output/delimited_args.rs
+index 8236736..e01b1c9 100644
+--- a/helios/src/output/delimited_args.rs
++++ b/helios/src/output/delimited_args.rs
+@@ -149,6 +149,8 @@ pub struct DelimitedArgsOutput {
+     control_tokens: Vec<(u32, String)>,
+     pending_controls: VecDeque<(String, u8)>,
+     pending_text: String,
++    search_allowed: bool,
++    search: super::search::Capture,
+ }
+ 
+ impl DelimitedArgsOutput {
+@@ -187,6 +189,8 @@ impl DelimitedArgsOutput {
+             control_tokens,
+             pending_controls: VecDeque::new(),
+             pending_text: String::new(),
++            search_allowed: !config.structured && super::search::declared(&config.tools),
++            search: Default::default(),
+         }
+     }
+ 
+@@ -587,6 +591,7 @@ impl DelimitedArgsOutput {
+                             self.state = State::ToolCallId { name, scan_pos: 0 };
+                         } else {
+                             let index = self.calls;
++                            self.search.begin(self.search_allowed, &name);
+                             events.push(Event::ToolBegin {
+                                 index,
+                                 name,
+@@ -636,6 +641,7 @@ impl DelimitedArgsOutput {
+                         ) else {
+                             unreachable!();
+                         };
++                        self.search.begin(self.search_allowed, &name);
+                         events.push(Event::ToolBegin {
+                             index,
+                             name,
+@@ -745,6 +751,8 @@ impl DelimitedArgsOutput {
+                             self.drain_buffer(end, chunk.len());
+                             chunk
+                         };
++                        let mut chunk = chunk;
++                        self.search.complete(&mut chunk);
+                         if !chunk.is_empty() {
+                             events.push(Event::ToolArguments { index, text: chunk });
+                         }
+@@ -772,6 +780,7 @@ impl DelimitedArgsOutput {
+                             self.clear_buffer();
+                             chunk
+                         };
++                        self.search.push(&chunk);
+                         events.push(Event::ToolArguments { index, text: chunk });
+                     }
+                     self.state = State::ToolArgs {
+@@ -1488,4 +1497,121 @@ mod tests {
+         p.finish(Termination::Eos).unwrap();
+         assert_eq!(p.consumed_bytes(), total_bytes);
+     }
++    fn search_parser(tools: Vec<serde_json::Value>) -> DelimitedArgsOutput {
++        DelimitedArgsOutput::new(
++            OutputConfig {
++                structured: false,
++                start: OutputStart::Content,
++                tools,
++            },
++            &tool_spec(),
++            Some(&reasoning_spec()),
++            controls(),
++        )
++    }
++
++    fn open_search(p: &mut DelimitedArgsOutput, name: &str, with_id: bool) -> Vec<Event> {
++        let mut v = Vec::new();
++        let mut pieces = vec![(TOK_CALL_OPEN, "[TOOL_CALLS]"), (TOK_ORDINARY, name)];
++        if with_id {
++            pieces.extend([(TOK_CALL_ID, "[CALL_ID]"), (TOK_ORDINARY, "test-id")]);
++        }
++        pieces.push((TOK_ARGS, "[ARGS]"));
++        for (i, t) in pieces {
++            v.extend(p.push(Input::Token(i)).unwrap());
++            v.extend(p.push(Input::Text(t)).unwrap());
++        }
++        v
++    }
++
++
++    fn search_decl() -> serde_json::Value {
++        json!({"type":"function","function":{"name":"web_search","parameters":{
++            "type":"object","properties":{"queries":{"type":"array","description":"1–10 search queries; their results are merged.","items":{"type":"string"}}},"required":["queries"]}}})
++    }
++
++    #[test]
++    fn search_second_call_each_split() {
++        let raw = r#"{"queries": ["site:taizhou.gov.cn 虚拟货币 挖矿 108台"}"#;
++        assert_eq!(raw.len(), 62);
++        let good = r#"{"queries": ["site:taizhou.gov.cn 虚拟货币 挖矿 108台"]}"#;
++        let first = r#"{"queries": ["a\"b] }", "二"]}"#;
++        assert!(serde_json::from_str::<serde_json::Value>(raw).unwrap_err().to_string().contains("column 62"));
++        for n in (0..=raw.len()).filter(|i|raw.is_char_boundary(*i)) {
++            let mut p = search_parser(vec![search_decl()]);
++            let mut a = Accumulator::new("test".into());
++            let mut wire=[String::new(),String::new(),String::new()];
++            let mut feed=|events|{
++                for delta in a.apply(events).unwrap(){
++                    for tc in delta["tool_calls"].as_array().unwrap(){
++                        let i=tc["index"].as_u64().unwrap() as usize;
++                        wire[i].push_str(tc["function"]["arguments"].as_str().unwrap());
++                    }
++                }
++            };
++            for (i,parts) in [vec![first],vec![&raw[..n],&raw[n..]],vec![first]].iter().enumerate(){
++                feed(open_search(&mut p,"web_search",i==1));
++                for s in parts { feed(p.push(Input::Text(s)).unwrap()); }
++            }
++            feed(p.finish(Termination::Eos).unwrap());
++            a.finish().unwrap();
++            assert_eq!(wire,[first,good,first]);
++            for (i,w) in wire.iter().enumerate(){assert_eq!(a.message()["tool_calls"][i]["function"]["arguments"],*w);}
++            assert_eq!(a.message()["tool_calls"][1]["id"],"test-id");
++        }
++    }
++
++    #[test]
++    fn search_requires_known_contract() {
++        let raw = r#"{"queries":["x"}"#;
++        let mut strict=search_decl();
++        strict["function"]["strict"]=json!(true);
++        let mut changed=search_decl();
++        changed["function"]["parameters"]["properties"]["queries"]["description"]=json!("other");
++        for (tools,name,structured) in [
++            (vec![search_decl()],"bash",false), (vec![search_decl()],"web_search",true),
++            (vec![search_decl(),search_decl()],"web_search",false),
++            (vec![strict],"web_search",false), (vec![changed],"web_search",false),
++        ] {
++            let mut p=DelimitedArgsOutput::new(OutputConfig{structured,start:OutputStart::Content,tools}, &tool_spec(), Some(&reasoning_spec()), controls());
++            assert!(!structured || !p.search_allowed);
++            if structured {continue;}
++            let mut a=Accumulator::new("test".into());
++            a.apply(open_search(&mut p,name,false)).unwrap();
++            let e=a.apply(p.push(Input::Text(raw)).unwrap()).unwrap_err();
++            assert!(e.to_string().contains("not valid JSON"));
++        }
++    }
++
++    #[test]
++    fn search_never_invents_queries_or_closes_on_stop() {
++        let long="a".repeat(16*1024);
++        for raw in [
++            r#"{"queries":["a","b"  }"#, r#"{"queries":["escaped\"x", "b"}"#,
++        ] {
++            let mut p=search_parser(vec![search_decl()]);
++            let mut a=Accumulator::new("t".into());
++            a.apply(open_search(&mut p,"web_search",false)).unwrap();
++            for (i,c) in raw.char_indices(){ a.apply(p.push(Input::Text(&raw[i..i+c.len_utf8()])).unwrap()).unwrap(); }
++            a.finish().unwrap();
++            assert_eq!(a.message()["tool_calls"][0]["function"]["arguments"],format!("{}]}}",&raw[..raw.len()-1]));
++        }
++        for raw in [r#"{"queries":[""]}"#,r#"{"queries":["a"]}"#, r#"{"queries":["  "}"#,
++            r#"{"queries":["a" "b"}"#,r#"{"queries":["a"],"queries":["b"}"#,r#"{"queries":[1,"b"}"#,
++            r#"{"queries":["x",}"#,r#"{"queries":["x"}}"#,r#"{"queries":["x\nz"}"#,
++            r#"{"extra":1,"queries":["x"}"#, r#"{"queries":"x"}"#,r#"{"queries":["a","b","c","d","e","f","g","h","i","j","k"}"#,
++            &format!("{{\"queries\":[\"{long}\"}}")] {
++            let mut capture=super::super::search::Capture::default();
++            capture.begin(true,"web_search");
++            let mut text=raw.to_string();
++            capture.complete(&mut text);
++            assert_eq!(text,raw);
++        }
++        for cause in [Termination::Cancelled,Termination::UserStop,Termination::ProtocolStop,Termination::OutputLimit,Termination::ExecutionError,Termination::Eos] {
++            let mut p=search_parser(vec![search_decl()]);
++            open_search(&mut p,"web_search",false);
++            p.push(Input::Text(r#"{"queries":["x""#)).unwrap();
++            match p.finish(cause){Ok(e)=>assert!(e.is_empty()),Err(_)=>assert_eq!(cause,Termination::Eos)}
++        }
++    }
+ }
+diff --git a/helios/src/output/search.rs b/helios/src/output/search.rs
+new file mode 100644
+index 0000000..92d862c
+--- /dev/null
++++ b/helios/src/output/search.rs
+@@ -0,0 +1,80 @@
++// SPDX-License-Identifier: Apache-2.0
++//! Recover a missing array terminator before the final object delimiter.
++//! The identity and schema must match the read-only DSH search contract.
++use serde::Deserialize;
++use serde_json::Value;
++use std::sync::atomic::{AtomicU64, Ordering};
++
++pub(crate) static INSERTIONS: AtomicU64 = AtomicU64::new(0);
++const LIMIT: usize = 16 * 1024;
++
++pub(super) fn declared(tools: &[Value]) -> bool {
++    let mut tools = tools
++        .iter()
++        .filter(|t| t["function"]["name"] == "web_search");
++    let Some(t) = tools.next() else { return false };
++    tools.next().is_none()
++        && t["type"] == "function"
++        && matches!(t["function"].get("strict"), None | Some(Value::Bool(false)))
++        && t["function"]["parameters"]
++            == serde_json::json!({
++                "type":"object", "properties":{"queries":{
++                    "type":"array", "description":"1–10 search queries; their results are merged.",
++                    "items":{"type":"string"}
++                }}, "required":["queries"]
++            })
++}
++
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Search {
++    queries: Vec<String>,
++}
++
++#[derive(Default)]
++pub(super) struct Capture(Option<String>);
++impl Capture {
++    pub(super) fn begin(&mut self, enabled: bool, name: &str) {
++        self.0 = (enabled && name == "web_search").then(String::new);
++    }
++
++    pub(super) fn push(&mut self, chunk: &str) {
++        if let Some(raw) = &mut self.0 {
++            if raw.len() + chunk.len() >= LIMIT {
++                self.0 = None;
++            } else {
++                raw.push_str(chunk);
++            }
++        }
++    }
++
++    pub(super) fn complete(&mut self, chunk: &mut String) {
++        let Some(mut raw) = self.0.take() else { return };
++        let Some(tail) = chunk.strip_suffix('}') else {
++            return;
++        };
++        if raw.len() + chunk.len() + 1 > LIMIT {
++            return;
++        }
++        raw.push_str(tail);
++        // Only a complete, quoted final query can be followed by the missing delimiter.
++        if !raw.trim_end().ends_with('"') {
++            return;
++        }
++        raw.push_str("]}");
++        let Ok(search) = serde_json::from_str::<Search>(&raw) else {
++            return;
++        };
++        if !(1..=10).contains(&search.queries.len())
++            || search
++                .queries
++                .iter()
++                .any(|q| q.trim().is_empty() || q.chars().any(char::is_control))
++        {
++            return;
++        }
++        // All earlier bytes may already be on the wire. Only edit this undelivered chunk.
++        chunk.insert(chunk.len() - 1, ']');
++        INSERTIONS.fetch_add(1, Ordering::Relaxed);
++    }
++}
+diff --git a/helios/src/runtime_core/mod.rs b/helios/src/runtime_core/mod.rs
+index ef3a0f8..5c28994 100644
+--- a/helios/src/runtime_core/mod.rs
++++ b/helios/src/runtime_core/mod.rs
+@@ -4010,13 +4010,12 @@ pub(in crate::runtime_core) fn attach_grammar_delivery_ranks(
+         });
+         return Ok(());
+     }
+-    let world = ranks.len();
+-    let controller = crate::grammar_delivery::Controller::new_with_world(
++    let contexts: Vec<_> = ranks.iter().map(|rank| rank.execution_context() as usize).collect();
++    let controller = crate::grammar_delivery::Controller::new_with_contexts(
+         descriptor,
+         req_cap,
+         completion_cap,
+-        world,
+-        ranks[0].execution_context() as usize,
++        &contexts,
+         ranks[0].device,
+     )?;
+     for (rank_idx, (rank, core)) in ranks.iter_mut().zip(cores.iter()).enumerate() {
+diff --git a/helios/src/scheduler.rs b/helios/src/scheduler.rs
+index a78f35e..15776e4 100644
+--- a/helios/src/scheduler.rs
++++ b/helios/src/scheduler.rs
+@@ -349,6 +349,9 @@ pub struct LiveRequest {
+     pub async_grammar: bool,
+     pub preserve_message_anchor: bool,
+     pub defer_uneconomical_anchor: bool,
++    material_only: bool,
++    tool_reply: bool,
++    tool_material: bool,
+     pub capture_prompt_endpoint: bool,
+     pub cache_write_policy: PrefixCacheWritePolicy,
+     pub error_code: Option<i64>,
+@@ -2631,6 +2634,49 @@ impl RequestScheduler {
+         Ok(())
+     }
+ 
++    pub(crate) fn mark_tool_reply(&mut self, handle: RequestHandle) -> Result<()> {
++        self.request_mut(handle)?.tool_reply = true;
++        Ok(())
++    }
++
++    pub(crate) fn mark_tool_material(&mut self, handle: RequestHandle) -> Result<()> {
++        self.request_mut(handle)?.material_only = true;
++        self.request_mut(handle)?.tool_material = true;
++        // Reserve a free physical snapshot before the next admission fragments
++        // the shared pool. The existing guard is revocable on page demand.
++        let request = self.request(handle)?;
++        if let Some(cut) = request.tool_cut()
++            && request.anchor_guard.is_none()
++            && matches!(request.phase, RequestPhase::Initialize | RequestPhase::Restore | RequestPhase::Prefill)
++            && cut as u64 > request.admission_reused_tokens
++            && self.request_anchor_endpoint(request) == Some(cut)
++        {
++            let rank = RetentionRank {
++                use_epoch: request.checkpoints.demand_epoch,
++                role: RetentionRole::Anchor,
++                consumed_tokens: cut as u64,
++            };
++            let keep = self.decode_growth_pages();
++            let mut guard = self.reserve_snapshot(keep);
++            // Old, fragmented snapshot backing can leave many free slots but
++            // no writable span. Only take an immediately feasible cache quote.
++            if guard.is_none() && !self.snapshot_pages.is_empty()
++                && let Some(quote) = self.quote_snapshots(1, keep, rank)
++            {
++                guard = self.apply_fresh_snapshot_quote(&quote)?.first().copied();
++            }
++            if let Some(id) = guard {
++                self.request_mut(handle)?.anchor_guard = Some(id);
++            }
++        }
++        Ok(())
++    }
++
++    pub(crate) fn mark_material_request(&mut self, handle: RequestHandle) -> Result<()> {
++        self.request_mut(handle)?.material_only = true;
++        Ok(())
++    }
++
+     /// Number of submitted frames awaiting completion across all modalities.
+     pub fn outstanding_frames(&self) -> usize {
+         self.submissions.len()
+@@ -2744,7 +2790,17 @@ impl RequestScheduler {
+             if need_pages == 0 && need_snapshots == 0 {
+                 return Ok(());
+             }
+-            if self.revoke_unused_anchor_guards() {
++            // Large admissions otherwise revoke each preceding live lane's
++            // anchor before even considering reclaimable old idle checkpoints.
++            // Never hold a guard at the expense of an infeasible admission.
++            let protect_live = snapshots == 0 && need_pages > 0
++                && pages >= 32768usize.div_ceil(self.capabilities.page_tokens)
++                && !self.snapshot_pages.is_empty()
++                && self.slots.iter().filter_map(|s| s.request.as_ref())
++                    .any(|r| r.anchor_guard.is_some() && r.material_only)
++                && !self.pending_resources(pages, snapshots)
++                && self.reclaim_fits(None, pages, snapshots);
++            if !protect_live && self.revoke_unused_anchor_guards() {
+                 prefix_state = None;
+                 continue;
+             }
+@@ -2783,6 +2839,11 @@ impl RequestScheduler {
+             }
+             self.apply_completion(update);
+             if evicted.retired.is_empty() {
++                if protect_live && self.revoke_unused_anchor_guards() {
++                    reclaimable_checked = false;
++                    prefix_state = None;
++                    continue;
++                }
+                 if self.cache.has_pins() {
+                     self.pinned_eviction_pressure = true;
+                 }
+@@ -2966,7 +3027,9 @@ impl RequestScheduler {
+         } else {
+             Vec::new()
+         };
+-        let skip_terminal = request.consumed_tokens <= request.prefix_tokens
++        let skip_terminal = (!preempted && request.short_material_tail()
++            && (!request.tool_reply || request.consumed_tokens.saturating_sub(request.admission_reused_tokens) <= 512))
++            || request.consumed_tokens <= request.prefix_tokens
+             || request.error_code.is_some()
+             || request.deferred_prefill
+             || !request.cache_write_policy.allows_gpu_checkpoints();
+@@ -3351,6 +3414,9 @@ impl RequestScheduler {
+             async_grammar: false,
+             preserve_message_anchor: spec.preserve_message_anchor,
+             defer_uneconomical_anchor: false,
++            material_only: false,
++            tool_reply: false,
++            tool_material: false,
+             capture_prompt_endpoint: false,
+             cache_write_policy: spec.cache_write_policy,
+             prompt_logprobs: spec.prompt_logprobs,
+diff --git a/helios/src/scheduler/checkpoints.rs b/helios/src/scheduler/checkpoints.rs
+index f3b4acd..cda9aec 100644
+--- a/helios/src/scheduler/checkpoints.rs
++++ b/helios/src/scheduler/checkpoints.rs
+@@ -811,8 +811,87 @@ impl<'a> IntervalPrefillPricer<'a> {
+     }
+ }
+ 
++fn reusable_chunk_end(start: usize, previous: usize, anchor: usize, chunk: usize) -> Option<usize> {
++    // Leave room for a changed question, even when the anchor is near a chunk edge.
++    if chunk == 0 || anchor.saturating_sub(previous.max(start)) < 32768.max(chunk.saturating_mul(4)) {
++        return None;
++    }
++    let full_chunks = (anchor - start - (chunk / 2).max(1)) / chunk;
++    Some(start + full_chunks * chunk)
++}
++
++// Align the near cut to a small prefill graph. The original chunk
++// boundary remains a fallback for edits longer than the suffix.
++fn suffix_cut(start: usize, prompt: usize, chunk: usize, capacities: impl Iterator<Item=usize>) -> Option<usize> {
++    let stride = capacities.filter(|&n| n >= 256 && n <= chunk / 8).min()?;
++    let last = prompt.checked_sub(start)?.checked_sub(256)?;
++    Some(start + last / stride * stride)
++}
++
++#[cfg(test)]
++#[test]
++fn near_cut_reserves_suffix() {
++    let cut = |n| suffix_cut(13, n, 8192, [128, 256, 1024, 8192].into_iter());
++    assert_eq!(cut(13 + 32768), Some(13 + 32512));
++    assert_eq!(cut(13 + 32767), Some(13 + 32256));
++    assert_eq!(cut(13), None);
++    assert_eq!(suffix_cut(0, 50000, 8192, [2048,8192].into_iter()), None);
++}
++
++#[cfg(test)]
++#[test]
++fn long_text_prefix_cut() {
++    assert_eq!(reusable_chunk_end(0, 1, 131000, 8192), Some(122880));
++    assert_eq!(reusable_chunk_end(0, 1, 131073, 8192), Some(122880));
++    assert_eq!(reusable_chunk_end(0, 129000, 131073, 8192), None);
++    assert_eq!(reusable_chunk_end(122880, 1, 131073, 8192), None);
++    assert_eq!(reusable_chunk_end(13, 13, 131118, 8192), Some(122893));
++    assert_eq!(reusable_chunk_end(13, 13, 32781, 8192), Some(24589));
++    assert_eq!(reusable_chunk_end(13, 13, 32780, 8192), None);
++    assert_eq!(reusable_chunk_end(0, 1, 8192, 0), None);
++    assert_eq!(reusable_chunk_end(0, 1, 8192, 8192), None);
++    assert_eq!(reusable_chunk_end(13, 13, 135180, 8192), Some(122893));
++    assert_eq!(reusable_chunk_end(13, 13, 135181, 8192), Some(131085));
++}
++
+ impl LiveRequest {
++    fn plain_material(&self) -> bool {
++        (self.material_only || (self.tool_reply && !self.preserve_message_anchor))
++            && self.prompt_tokens >= 32768
++            && !self.prefill_only && !self.grammar_constrained && !self.prompt_logprobs
++            && !self.capture_prompt_endpoint && !self.defer_uneconomical_anchor
++            && self.inbound_reused_tokens == 0 && self.image_slot.is_none()
++            && self.prefill_spans.is_empty() && self.conditioned_windows.is_empty()
++            && self.conditioned_inputs_ready && self.conditioned_features.as_ref().is_none_or(Vec::is_empty)
++            && self.cache_write_policy.allows_gpu_checkpoints()
++    }
++
++    // Reserve one guaranteed near anchor for the initial tool-bearing user turn.
++    // Do not override existing chat boundaries, media, or endpoint capture.
++    pub(super) fn tool_cut(&self) -> Option<usize> {
++        if !self.tool_material || !self.plain_material() || self.preserve_message_anchor {
++            return None;
++        }
++        let cut = (self.prompt_tokens - 128) / 256 * 256;
++        if self.message_boundaries.iter().any(|&end| end >= cut && end + 128 <= self.prompt_tokens) {
++            return None;
++        }
++        self.checkpoint_endpoint_eligible(cut).then_some(cut)
++    }
++
++    pub(super) fn short_material_tail(&self) -> bool {
++        self.plain_material() && self.prefix.is_some()
++            && self.admission_reused_tokens >= 32256
++            && self.prompt_tokens.saturating_sub(self.admission_reused_tokens as usize) <= 512
++    }
++
+     pub(super) fn checkpoint_anchor(&self) -> usize {
++        if self.short_material_tail() {
++            return self.admission_reused_tokens as usize;
++        }
++        if let Some(cut) = self.tool_cut() {
++            return cut;
++        }
+         if self.prefill_only {
+             return self.prompt_tokens;
+         }
+@@ -1226,6 +1305,11 @@ impl RequestScheduler {
+         tests::SELECTIONS.set(tests::SELECTIONS.get() + 1);
+         let mut accounting = request.checkpoints.clone();
+         let start = Self::prefill_cursor(request);
++        if request.short_material_tail() {
++            accounting.cuts.clear();
++            accounting.reserved_ns = 0;
++            return (accounting, false, false);
++        }
+         let is_forced_prompt_endpoint = |cut: &Cut| {
+             request.capture_prompt_endpoint
+                 && cut.role == RetentionRole::Endpoint
+@@ -1465,6 +1549,40 @@ impl RequestScheduler {
+         {
+             candidates.push((request.prompt_tokens, RetentionRole::Endpoint));
+         }
++        // A template may put its last boundary before a long final message.
++        // Anchor the whole-chunk cut to the stable admission/anchor baseline so
++        // unmeasured-cost fallback re-evaluations keep the same cut until reached,
++        // and cold/warm requests align identically to the interior anchor.
++        let long_tail_base = if anchor < request.prompt_tokens {
++            baseline_start.max(anchor)
++        } else {
++            baseline_start
++        };
++        if !request.prompt_logprobs
++            && !request.message_boundaries.is_empty()
++            && request.image_slot.is_none()
++            && request.conditioned_windows.is_empty()
++            && request.prefill_spans.is_empty()
++            && let Some(chunk) = catalog.last().map(|entry| entry.capacity)
++            && let Some(end) = reusable_chunk_end(long_tail_base, 0, request.prompt_tokens, chunk)
++            && request.checkpoint_endpoint_eligible(end)
++            && !request.message_boundaries.iter().any(|&boundary| boundary.abs_diff(end) < chunk / 2)
++            && end != anchor
++        {
++            if end > start {
++                candidates.push((end, RetentionRole::Message));
++            }
++            if request.material_only && request.plain_material() && let Some(near) = suffix_cut(long_tail_base, request.prompt_tokens, chunk,
++                catalog.iter().map(|entry| entry.capacity))
++                && near > start
++                && near > end
++                && near != anchor
++                && request.checkpoint_endpoint_eligible(near)
++                && !request.message_boundaries.iter().any(|&boundary| boundary.abs_diff(near) < 256)
++            {
++                candidates.push((near, RetentionRole::Message));
++            }
++        }
+         // The interval between accepted cuts is shared by every candidate inside it.
+         let mut between: Option<((usize, usize), Option<u64>)> = None;
+         for (endpoint, role) in candidates {
+@@ -2070,7 +2188,7 @@ impl RequestScheduler {
+         if self.limits.snapshots == 0 || !request.cache_write_policy.allows_gpu_checkpoints() {
+             return Ok(None);
+         }
+-        if request.deferred_prefill {
++        if request.deferred_prefill || request.short_material_tail() {
+             return Ok(None);
+         }
+         if !self.budget_interior_anchor(request)
+@@ -5531,6 +5649,50 @@ mod tests {
+         scheduler.cancel(ep_handle).unwrap();
+     }
+ 
++
++    #[test]
++    fn nemo_tool_anchor_preserves_near2_and_releases_the_guard() {
++        let template = super::super::tests::scheduler(2, 128, 16);
++        let mut scheduler = RequestScheduler::new(
++            [11; 32],
++            SchedulerLimits { request_slots: 4, max_active: 4, max_sequence_tokens: 65_536,
++                prefill_chunk_size: 8192, pages: 4096, snapshots: 16 },
++            template.capabilities.clone(),
++        ).unwrap();
++        scheduler.prefill_graphs(&[256, 512, 1024, 2048, 4096, 6144, 8192]).unwrap();
++        let mut spec = super::super::tests::spec(45_123, 8);
++        spec.message_boundaries = vec![14, 45_117];
++        let free = scheduler.free_snapshots.len();
++        let h = scheduler.admit(spec.clone()).unwrap();
++        scheduler.mark_material_request(h).unwrap();
++        assert_eq!(scheduler.request(h).unwrap().tool_cut(), None);
++        scheduler.cancel(h).unwrap();
++        let h = scheduler.admit(spec.clone()).unwrap();
++        scheduler.mark_tool_material(h).unwrap();
++        assert_eq!(scheduler.request(h).unwrap().tool_cut(), Some(44_800));
++        let guard = scheduler.request(h).unwrap().anchor_guard.is_some();
++        assert_eq!(scheduler.free_snapshots.len() + usize::from(guard), free);
++        scheduler.cancel(h).unwrap();
++        assert_eq!(scheduler.free_snapshots.len(), free);
++        let h = scheduler.admit(spec.clone()).unwrap();
++        scheduler.mark_tool_reply(h).unwrap();
++        let r = scheduler.request(h).unwrap();
++        assert_eq!(r.tool_cut(), None);
++        assert!(!r.short_material_tail());
++        scheduler.cancel(h).unwrap();
++        let h = scheduler.admit(spec.clone()).unwrap();
++        scheduler.require_prompt_endpoint_checkpoint(h).unwrap();
++        scheduler.mark_tool_material(h).unwrap();
++        assert_eq!(scheduler.request(h).unwrap().tool_cut(), None);
++        scheduler.cancel(h).unwrap();
++        spec.message_boundaries = vec![14, 44_951, 45_117];
++        let h = scheduler.admit(spec).unwrap();
++        scheduler.mark_tool_material(h).unwrap();
++        assert_eq!(scheduler.request(h).unwrap().tool_cut(), None);
++        scheduler.cancel(h).unwrap();
++        assert_eq!(scheduler.free_snapshots.len(), free);
++    }
++
+     #[test]
+     fn default_fraction_budgets_interior_anchor_splits_and_preserves_prefix_and_terminal_capture() {
+         // SM120-like prefill catalog: fixed weight-read floor makes splitting a 453-token
+@@ -8433,4 +8595,142 @@ mod tests {
+             ]
+         );
+     }
++
++
++    #[test]
++    fn long_tail_cut_survives_unmeasured_tail_bucket_across_prefill_steps() {
++        let template = super::super::tests::scheduler(1, 128, 16);
++        let caps = [256usize, 512, 1024, 2048, 4096, 6144, 8192];
++        let mut scheduler = RequestScheduler::new(
++            [9; 32],
++            SchedulerLimits {
++                max_sequence_tokens: 1_048_576,
++                prefill_chunk_size: 8192,
++                pages: 8192,
++                snapshots: 16,
++                ..template.limits
++            },
++            template.capabilities.clone(),
++        )
++        .unwrap();
++        scheduler.prefill_graphs(&caps).unwrap();
++        let mut graphs = super::super::tests::duration_graphs(1);
++        graphs.retain(|g| g.kind != GraphKind::Prefill);
++        for cap in caps {
++            graphs.push(crate::execution::GraphDescriptor {
++                grammar_delivery: false,
++                output_bindings: vec![],
++                tuned_bindings: vec![],
++                confidence_width: 0,
++                draft_tokens: 0,
++                packed_token_capacity: 0,
++                name: format!("prefill{cap}"),
++                kind: GraphKind::Prefill,
++                sampling_mode: crate::execution::SamplingMode::General,
++                handle: 1,
++                batch_capacity: 1,
++                token_capacity: cap,
++                prefill_capacity: 0,
++                estimated_duration_ns: 0,
++                input_bindings: vec![],
++            });
++        }
++        scheduler.measured_graph_durations(&graphs).unwrap();
++        // Only the small and largest buckets are measured; the 4,517-token tail prices
++        // through the unmeasured 6,144 bucket, forcing repeated fallback re-evaluation.
++        measure(&mut scheduler, GraphKind::Prefill, 256, 34_000_000);
++        measure(&mut scheduler, GraphKind::Prefill, 8192, 504_000_000);
++        measure(&mut scheduler, GraphKind::Snapshot, 1, 58_000);
++        let mut spec = super::super::tests::spec(496_050, 1);
++        spec.message_boundaries = vec![13];
++        let handle = scheduler.admit(spec).unwrap();
++        {
++            let req = scheduler.request_mut(handle).unwrap();
++            req.admission_reused_tokens = 13;
++            req.prefix_tokens = 13;
++            req.consumed_tokens = 13;
++        }
++        let message_cut = |scheduler: &mut RequestScheduler| {
++            let (selection, _, _) = scheduler.checkpoint_selection(scheduler.request(handle).unwrap());
++            assert_eq!(selection.initial_prefill_ns, None, "unmeasured tail bucket must force fallback pricing");
++            selection
++                .cuts
++                .iter()
++                .find(|cut| cut.role == RetentionRole::Message)
++                .map(|cut| cut.endpoint)
++        };
++        assert_eq!(message_cut(&mut scheduler), Some(491_533));
++        for consumed in [466_957usize, 483_341] {
++            scheduler.request_mut(handle).unwrap().consumed_tokens = consumed as u64;
++            assert_eq!(
++                message_cut(&mut scheduler),
++                Some(491_533),
++                "cut must not evaporate before it is reached (consumed={consumed})"
++            );
++            assert_eq!(
++                scheduler.checkpoint_cut(scheduler.request(handle).unwrap()),
++                Some(491_533)
++            );
++        }
++        scheduler.request_mut(handle).unwrap().consumed_tokens = 491_533;
++        assert_eq!(message_cut(&mut scheduler), None);
++    }
++
++    #[test]
++    fn long_tail_cut_aligns_cold_and_warm_requests_to_anchor() {
++        let template = super::super::tests::scheduler(1, 128, 16);
++        let caps = [256usize, 512, 1024, 2048, 4096, 6144, 8192];
++        let mut scheduler = RequestScheduler::new(
++            [9; 32],
++            SchedulerLimits {
++                max_sequence_tokens: 1_048_576,
++                prefill_chunk_size: 8192,
++                pages: 8192,
++                snapshots: 16,
++                ..template.limits
++            },
++            template.capabilities.clone(),
++        )
++        .unwrap();
++        scheduler.prefill_graphs(&caps).unwrap();
++        let mut graphs = super::super::tests::duration_graphs(1);
++        graphs.retain(|g| g.kind != GraphKind::Prefill);
++        for cap in caps {
++            graphs.push(crate::execution::GraphDescriptor {
++                grammar_delivery: false,
++                output_bindings: vec![],
++                tuned_bindings: vec![],
++                confidence_width: 0,
++                draft_tokens: 0,
++                packed_token_capacity: 0,
++                name: format!("prefill{cap}"),
++                kind: GraphKind::Prefill,
++                sampling_mode: crate::execution::SamplingMode::General,
++                handle: 1,
++                batch_capacity: 1,
++                token_capacity: cap,
++                prefill_capacity: 0,
++                estimated_duration_ns: 0,
++                input_bindings: vec![],
++            });
++        }
++        scheduler.measured_graph_durations(&graphs).unwrap();
++        linear_costs(&mut scheduler);
++        let mut spec = super::super::tests::spec(496_040, 1);
++        spec.message_boundaries = vec![13];
++        let handle = scheduler.admit(spec).unwrap();
++        let (selection, _, _) = scheduler.checkpoint_selection(scheduler.request(handle).unwrap());
++        let message = selection
++            .cuts
++            .iter()
++            .find(|cut| cut.role == RetentionRole::Message)
++            .expect("cold long-tail request must retain the whole-chunk cut");
++        assert_eq!(message.endpoint, 491_533);
++        assert_eq!(message.split_ns, 0);
++        assert!(selection
++            .cuts
++            .iter()
++            .any(|cut| cut.endpoint == 13 && cut.role == RetentionRole::Anchor));
++        assert!(!selection.cuts.iter().any(|cut| cut.endpoint == 491_520));
++    }
+ }
+diff --git a/helios/src/server/audio.rs b/helios/src/server/audio.rs
+index dbee722..f0b6014 100644
+--- a/helios/src/server/audio.rs
++++ b/helios/src/server/audio.rs
+@@ -1426,6 +1426,9 @@ async fn handle_speech(
+         prefill_only: false,
+         preserve_message_anchor: false,
+         defer_uneconomical_anchor: false,
++        material_only: false,
++            tool_reply: false,
++            tool_material: false,
+     };
+ 
+     let mut generation = runtime.generate(prompt)?;
+@@ -1860,6 +1863,9 @@ mod tests {
+             prefill_only: false,
+             preserve_message_anchor: false,
+             defer_uneconomical_anchor: false,
++            material_only: false,
++            tool_reply: false,
++            tool_material: false,
+             cache_write_policy: Default::default(),
+         };
+ 
+diff --git a/helios/src/server/images.rs b/helios/src/server/images.rs
+index acc272e..3d7e75e 100644
+--- a/helios/src/server/images.rs
++++ b/helios/src/server/images.rs
+@@ -3980,6 +3980,9 @@ pub(crate) mod tests {
+             prefill_only: false,
+             preserve_message_anchor: false,
+             defer_uneconomical_anchor: false,
++            material_only: false,
++            tool_reply: false,
++            tool_material: false,
+             cache_write_policy: Default::default(),
+         };
+         let mut text_gens = runtime
+diff --git a/helios/src/server/metrics.rs b/helios/src/server/metrics.rs
+index 135087d..02dc396 100644
+--- a/helios/src/server/metrics.rs
++++ b/helios/src/server/metrics.rs
+@@ -1699,6 +1699,11 @@ impl Metrics {
+                 "Queued, active, or unread served HTTP and Decisions requests cancelled or disconnected before output validation completes (or before model generation completes for direct in-process ModelRuntime::generate* callers).",
+                 &self.cancelled,
+             ),
++            (
++                "search_array_closures_total",
++                "DSH search arguments with one validated closing array delimiter inserted.",
++                &crate::output::search::INSERTIONS,
++            ),
+             (
+                 "requests_failed_total",
+                 "Model requests failed by admission, execution, grammar, or output processing.",
+diff --git a/helios/src/server/request.rs b/helios/src/server/request.rs
+index 0a0a84f..7d8756f 100644
+--- a/helios/src/server/request.rs
++++ b/helios/src/server/request.rs
+@@ -755,6 +755,21 @@ fn prepare_inference_inner(
+             prefill_only: false,
+             preserve_message_anchor,
+             defer_uneconomical_anchor: trailing_message_mutated,
++            tool_material: !request.tools.is_empty(),
++            tool_reply: raw.is_none() && !request.tools.is_empty()
++                && !trailing_message_mutated && !preserve_message_anchor
++                && normalized.last().is_some_and(|msg| msg["role"] == "tool")
++                && opts.logprobs.is_none() && opts.prompt_logprobs.is_none(),
++            material_only: raw.is_none()
++                // For a first user turn with tool definitions the rendered token
++                // sequence already includes the schemas. Reuse still requires
++                // exact prefix match and all normal scheduler constraints.
++                && (request.tools.is_empty() || previous_prefix.is_none())
++                && !trailing_message_mutated
++                && normalized.len() == 1 + usize::from(first_is_system)
++                && normalized.last().is_some_and(|msg| msg["role"] == "user")
++                && opts.logprobs.is_none()
++                && opts.prompt_logprobs.is_none(),
+         },
+         output,
+         rendered_prompt: rendered.text,
+@@ -2418,6 +2433,9 @@ mod tests {
+                 prefill_only: false,
+                 preserve_message_anchor: false,
+                 defer_uneconomical_anchor: false,
++                material_only: false,
++            tool_reply: false,
++            tool_material: false,
+             },
+             output: None,
+             rendered_prompt: String::new(),
+diff --git a/helios/src/server/runtime.rs b/helios/src/server/runtime.rs
+index c51229a..e0934bb 100644
+--- a/helios/src/server/runtime.rs
++++ b/helios/src/server/runtime.rs
+@@ -65,6 +65,9 @@ pub struct Prompt {
+     /// Defer splitting an observed ephemeral-tail anchor on cached continuations when the
+     /// split overhead exceeds the newly added prefix's marginal prefill duration.
+     pub defer_uneconomical_anchor: bool,
++    pub material_only: bool,
++    pub tool_reply: bool,
++    pub tool_material: bool,
+ }
+ 
+ #[derive(Clone)]
+@@ -5067,6 +5070,20 @@ impl<'a> Worker<'a> {
+                 }
+                 continue;
+             }
++            if parked.is_none() && incoming.fanout_leader.is_none()
++                && incoming.prompt.conditioned_inputs.is_empty()
++                && incoming.prompt.data.audio_reference.is_none()
++            {
++                if incoming.prompt.tool_reply {
++                    self.scheduler.mark_tool_reply(handle)?;
++                } else if incoming.prompt.material_only {
++                    if incoming.prompt.tool_material {
++                        self.scheduler.mark_tool_material(handle)?;
++                    } else {
++                        self.scheduler.mark_material_request(handle)?;
++                    }
++                }
++            }
+             let initial_prompt_tokens = parked
+                 .as_ref()
+                 .and_then(|parked| parked.carried.prompt_tokens)
+@@ -8434,6 +8451,9 @@ mod tests {
+                 tml_guard: None,
+                 preserve_message_anchor: false,
+                 defer_uneconomical_anchor: false,
++                material_only: false,
++            tool_reply: false,
++            tool_material: false,
+                 cache_write_policy: Default::default(),
+             },
+             derived_cache_salt: None,
+diff --git a/helios/src/server/runtime/phase_tests.rs b/helios/src/server/runtime/phase_tests.rs
+index d0ef6f7..a119bf6 100644
+--- a/helios/src/server/runtime/phase_tests.rs
++++ b/helios/src/server/runtime/phase_tests.rs
+@@ -242,6 +242,9 @@ impl Fixture {
+             prefill_only: false,
+             preserve_message_anchor: false,
+             defer_uneconomical_anchor: false,
++            material_only: false,
++            tool_reply: false,
++            tool_material: false,
+             cache_write_policy: Default::default(),
+             ignore_eos: false,
+             cache_salt: None,
+@@ -8187,6 +8190,9 @@ fn model_runtime_close_joins_image_preparation_before_executor_close_and_propaga
+         cache_write_policy: Default::default(),
+         preserve_message_anchor: false,
+         defer_uneconomical_anchor: false,
++        material_only: false,
++        tool_reply: false,
++        tool_material: false,
+     };
+     let _generation = runtime.generate(prompt).unwrap();
+ 
+@@ -22224,6 +22230,9 @@ async fn prefill_anchor_completes_with_finish_reason_stop_zero_output_and_full_p
+         cache_write_policy: Default::default(),
+         preserve_message_anchor: false,
+         defer_uneconomical_anchor: false,
++        material_only: false,
++        tool_reply: false,
++        tool_material: false,
+     };
+ 
+     let mut prefill_gen = runtime.prefill_anchor(make_prompt(16)).unwrap();
+diff --git a/helios/src/server/runtime/prompt_tests.rs b/helios/src/server/runtime/prompt_tests.rs
+index bff38fc..ef18acc 100644
+--- a/helios/src/server/runtime/prompt_tests.rs
++++ b/helios/src/server/runtime/prompt_tests.rs
+@@ -56,6 +56,9 @@ fn prompt_prefill_gpu_and_native_costs() {
+                         prefill_only: false,
+                         preserve_message_anchor: false,
+                         defer_uneconomical_anchor: false,
++                        material_only: false,
++                        tool_reply: false,
++                        tool_material: false,
+                         cache_write_policy: Default::default(),
+                     };
+                     runtime.metrics().scheduler_trace.drain(&mut samples);

@@ -3,9 +3,9 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 work=${1:?usage: build_runtime.sh WORK_DIRECTORY}
-"$here/prepare.sh" "$work" inference
+"$here/scripts/prepare_runtime.sh" "$work/runtime"
 work=$(cd "$work" && pwd)
-cargo build --locked --release --manifest-path "$work/inference/flare-cli/Cargo.toml" \
+cargo build --locked --release --manifest-path "$work/runtime/flare-cli/Cargo.toml" \
     --target-dir "$work/target" --bin flare
 "$work/target/release/flare" run --help >/dev/null
 printf 'Serving binary: %s\n' "$work/target/release/flare"

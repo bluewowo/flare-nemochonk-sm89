@@ -15,7 +15,8 @@ if [[ $# == 2 ]]; then
 fi
 mkdir -p "$work"
 work=$(cd "$work" && pwd)
-[[ ! -e "$NEMO_STATE/config.toml" && ! -e "$NEMO_STATE/production" ]] ||
+[[ ! -e "$NEMO_STATE/config.toml" && ! -e "$NEMO_STATE/production" && ! -e "$NEMO_STATE/la15" &&
+   ! -e "$NEMO_STATE/development-signing-key.pem" && ! -e "$NEMO_STATE/development-publisher.json" ]] ||
     { echo 'Existing state detected. Use the individual steps or select a fresh NEMO_STATE.' >&2; exit 1; }
 "$profile/scripts/setup_env.sh" "$work"
 source "$work/venv/bin/activate"
@@ -34,4 +35,5 @@ if (( ${#cores[@]} != 1 )); then
     exit 1
 fi
 "$profile/scripts/build_production.sh" "$work" "$(dirname "${cores[0]}")" "$NEMO_STATE/production"
-exec "$profile/nemo.sh" run "$NEMO_STATE/production/multiD2/model.safetensors" reserved
+"$profile/scripts/upgrade_la15.sh" "$work" "$NEMO_STATE/production/multiD2" "$NEMO_STATE/la15"
+exec "$profile/nemo.sh" run "$NEMO_STATE/la15/LA15/model.safetensors" reserved

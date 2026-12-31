@@ -102,6 +102,9 @@ def build(orig, dest, key, kernels, name):
             )
         elif name == "FADR2":
             changes = prefill.build(source, rank, kernels)
+        elif name in ("scratch", "LA15"):
+            from converters.la15 import build as optimize
+            changes = optimize(source, rank, kernels, name)
         elif name == "multiD2":
             expected = hashlib.sha256(
                 (kernels / "select2.cubin").read_bytes()
@@ -195,7 +198,7 @@ def build(orig, dest, key, kernels, name):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=("C", "FADR2", "multiD2"))
+    parser.add_argument("stage", choices=("C", "FADR2", "multiD2", "scratch", "LA15"))
     for path in ["source", "destination", "key", "kernels"]:
         parser.add_argument(path, type=Path)
     a = parser.parse_args()

@@ -1,6 +1,6 @@
-# NemoChonk Nano 95B-A7B 双 RTX 4090 48 GB 部署配方
+# NemoChonk Nano 95B-A7B LA15 双 RTX 4090 48 GB 部署配方
 
-This community profile targets two 48 GB Ada cards (SM89, TP2). It includes source overlays, a signed three-stage rebuild, kernel sources and measured results. The production graph rewrites require the matching captured layouts. No weights, executable cores or signing keys are distributed.
+This community profile targets two 48 GB Ada cards (SM89, TP2). It includes source overlays, a signed multi-stage rebuild, kernel sources and measured results. The production graph rewrites require the matching captured layouts. No weights, executable cores or signing keys are distributed.
 
 模型为 [mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/tree/9cd610c3f4de49ebdaed5ca745acee74757713d6)。这里记录的是两张**每卡 48 GB** 的 RTX 4090 在 Linux 单机上的 Flare 配置。两张标准 24 GB 卡未验证。
 
@@ -10,11 +10,11 @@ This community profile targets two 48 GB Ada cards (SM89, TP2). It includes sour
 | 理解生产版的速度和容量 | [内核与计算图](OPTIMIZATIONS.md) | 输出头、MoE、稀疏注意力、通信重叠、前缀复用和计算图对照 |
 | 查看或复测性能 | [测量方法与结果](#测量方法与结果) | 原生 HTTP 接口、单路解码、长档案检索和生成 |
 
-**复现边界**　线上核心标记为 `C-FADR2-multiD2`。基础导出使用 MXFP8 草稿头。线上单路计算图另有 BF12 主头、NVFP4 草稿头、预填充与长上下文改写。`nemo.sh export` 只生成基础核心。生产流程还需调用 [build_production.sh](scripts/build_production.sh)，该脚本会按指定布局改写、重打包并用本地开发密钥签名。请在专用工作区运行，仅处理自己导出的可信核心和自己构建的内核。
+**默认部署 LA15**。从指定快照导出基础核心，再依次生成 `C → FADR2 → multiD2 → scratch → LA15`。中间结果可单独启动和回退。导出和重建在私有目录完成。首次部署直接用[首页命令](../README.md#快速部署)，下文分步命令用于排障和已有核心升级。只有原始权重和匹配的图布局受支持。
 
 ## 选择部署路径
 
-[首页快速部署](../README.md#快速部署)和下文的分步部署二选一。两者都使用 [sources.lock](sources.lock) 中的固定提交和补丁后源码树。请完整克隆仓库，保留 Git 元数据。直接下载 ZIP 可能无法使用本地历史，需要从上游获取基准提交。默认只监听 127.0.0.1 的 8085 端口。公开配方没有主机专用服务、挖矿切换、DUO 向量或本地工具解析补丁。
+[首页快速部署](../README.md#快速部署)和下文的分步部署二选一。两者都使用 [sources.lock](sources.lock) 中的固定提交和补丁后源码树。请完整克隆仓库，保留 Git 元数据。直接下载 ZIP 可能无法使用本地历史，需要从上游获取基准提交。默认只监听 127.0.0.1 的 8085 端口。公开配方没有主机专用服务、显卡热切或 DUO 向量。服务端含原生搜索参数的有限校验。
 
 从空目录部署时，把工作目录和状态目录放在仓库外，分开存放，路径避免空格。使用普通用户，执行 `umask 077`，不要给其他用户读写状态目录。先核实两张显卡空闲和主机可用空间。完整导出要保留原始权重、基础核心、多个重建目录以及编译缓存。主机前缀缓存预算默认 64G，另需给模型和系统保留内存。内存不足时在启动前下调 config.toml 中的 `[prefix_cache]` 的 `memory`，不要把主机缓存容量加到单请求窗口。
 
@@ -44,7 +44,7 @@ nvidia-smi topo -p2p w
 
 先确认两卡之间 P2P 读写可用。物理卡由 `CUDA_VISIBLE_DEVICES` 选择，脚本中的 `--gpus 0,1` 为进程内编号。不要让其他作业与导出进程争抢显存。脚本不改驱动、功耗、显存频率或系统服务。
 
-[sources.lock](sources.lock) 每行依次给出目录名、上游仓库、基准提交和打补丁后的 Git tree。脚本将补丁加入独立源码目录的暂存区，重复执行时核对文件树。发现版本或文件不符就停止。保留现有工作，另选空目录重试即可。
+[sources.lock](sources.lock) 每行依次给出目录名、上游仓库、基准提交和打补丁后的 Git tree。服务端独立固定在 [Flare 0.7.11](https://github.com/NVIDIA/hyperflare-inference/tree/bf94837e48acaba844eea1718be6f32c2115d4c2)。[准备脚本](scripts/prepare_runtime.sh)核对基准提交和[补丁](patches/runtime-0711.patch)应用后的整树摘要。`$WORK/inference` 只用于导出，`$WORK/runtime` 用于服务，两者不要混编。脚本将补丁加入独立源码目录的暂存区，重复执行时核对文件树。发现版本或文件不符就停止。保留现有工作，另选空目录重试即可。
 
 ```bash
 ./scripts/setup_env.sh "$WORK"
@@ -78,15 +78,18 @@ find "$NEMO_STATE/cores" -name model.safetensors
 
 首次初始化创建 config.toml，已有文件不会被覆盖。Ignition 默认在配置旁创建本地开发密钥和公开验证文件。保留原密钥，勿提交目录、密钥或信任记录。对外分发核心需要另行配置[正式签名](https://github.com/NVIDIA/hyperflare-inference/blob/7af47681272586bf3d106b432e8cfc7f54444a2a/docs/signing.md)。
 
-导出用户独占 `$NEMO_STATE/development-signing-key.pem`。重建时必须使用与基础核心相同的签名者，不能用另一把新密钥替代。仅服务需要完整核心、配置、`development-publisher.json` 和本机核准的 `trust.toml`。迁机先独立核对公钥，再按提示建立信任。私钥丢失时仍可验证原核心，重新制作则需重新导出并用自己的密钥签名。不要提交状态目录、复制他人的信任文件或关闭验签。不要设置 PYTHONOPTIMIZE 或使用 python -O。
+导出用户独占 `$NEMO_STATE/development-signing-key.pem`，重建要求普通文件、本人所有且权限为 0600。重建时必须使用与基础核心相同的签名者，不能用另一把新密钥替代。仅服务需要完整核心、配置、`development-publisher.json` 和本机核准的 `trust.toml`。迁机先独立核对公钥，再按提示建立信任。私钥丢失时仍可验证原核心，重新制作则需重新导出并用自己的密钥签名。不要提交状态目录、复制他人的信任文件或关闭验签。不要设置 PYTHONOPTIMIZE 或使用 python -O。
 
 ## 3. 从基础核心生成生产核心
 
 在同一个文件系统给中间产物留出空间。脚本以硬链接复用未修改的数据文件，勿就地修改任一版本的共享文件。下方 BASE 是包含 model.safetensors 和关联文件的完整导出目录。使用全新的输出目录。
 
 ```bash
-export BASE=/path/to/exported-core-directory
+mapfile -d '' -t files < <(find "$NEMO_STATE/cores" -name model.safetensors -print0)
+[[ ${#files[@]} == 1 ]] || { echo '需要唯一的基础导出目录'; exit 1; }
+export BASE="$(dirname "${files[0]}")"
 ./scripts/build_production.sh "$WORK" "$BASE" "$NEMO_STATE/production"
+./scripts/upgrade_la15.sh "$WORK" "$NEMO_STATE/production/multiD2" "$NEMO_STATE/la15"
 ```
 
 1. 从经过补丁处理的 FlashInfer 分别构建 FC1、FC2 与注意力变体，编译两个 rank 的通信程序及输出头、候选合并内核。
@@ -98,11 +101,27 @@ export BASE=/path/to/exported-core-directory
 
 此次离线验证从留存的 C 版开始，用临时测试密钥和留存的内核重建 FADR2、multiD2。两个阶段的两个 rank 执行描述与全部计算图均与生产样本一致。重新打包的双卡输出头有效载荷分别为 831,209,472 和 831,414,272 字节，摘要均与生产样本匹配。原始 DCP 核心已清理，未重新执行该基础核心至 C 的转换、整套 GPU 编译与新部署推理。
 
+### 从 multiD2 升级到 LA15
+
+若已执行上节两条重建命令，直接进入第 4 节。已有符合本项目布局的 multiD2 时，在新版仓库的 `sm89-nemochonk` 目录使用原 `NEMO_STATE` 和完整编译环境。`WORK` 应含 `venv`、`proto` 及固定导出工具链，缺少时在新 WORK 运行 `./scripts/setup_env.sh "$WORK"`。保留旧二进制供回退。
+
+```bash
+export CUDA_VISIBLE_DEVICES=0,1
+./scripts/build_runtime.sh "$WORK"
+export PATH="$WORK/target/release:$PATH"
+./scripts/upgrade_la15.sh "$WORK" "$NEMO_STATE/production/multiD2" "$NEMO_STATE/la15"
+```
+
+重建脚本要求源、目标位于同一文件系统，输出目录必须不存在。先复用 44 MiB 临时区，再重建两卡的 `prefill8192`。检查每卡日志中的 `exact fusion 28`、`wide 44`、`cut 28`。两个阶段都核对输入发布者、签名和受影响的资源块，写出后再次验证签名。私钥不匹配就停止。旧版若使用额外修改的图或缺少原签名密钥，从官方快照在新状态目录重新导出。
+
 ## 4. 本机启动、调用和停止
 
 ```bash
 # 按导出结果填写完整路径，保留整个核心目录及关联数据文件
-export CORE="$NEMO_STATE/production/multiD2/model.safetensors"
+export CORE="$NEMO_STATE/la15/LA15/model.safetensors"
+flare inspect "$CORE" --config "$NEMO_STATE/config.toml" \
+  --publisher-keys "$NEMO_STATE/development-publisher.json" \
+  --trust-store "$NEMO_STATE/trust.toml" --json >/dev/null
 ./nemo.sh run "$CORE" reserved
 ```
 
@@ -123,10 +142,14 @@ curl -fsS http://127.0.0.1:8085/v1/chat/completions \
 | 显存 | `reserved` 每卡预留 1,110 MiB。`dedicated` 省略这项预留 |
 | 共享使用 | 原部署外部调度器在空闲 60 秒后检查两卡余量。此处仅提供显存预留，未安装热切守护进程或其他计算任务 |
 | 缓存 | 嵌入表驻留主机 RAM，前缀缓存预算 64G，KV 按内存限制配置 |
-| 线上容量 | 单会话输入和输出合计最高 1,048,576 token。预留模式实测共享 3,495,168 token，27,306 页，每页 128 token。并发会话分摊容量 |
+| 线上容量 | 单会话输入和输出合计最高 1,048,576 token。预留模式实测共享 3,497,984 token，27,328 页，每页 128 token。并发会话分摊容量 |
 | 采样 | 配方默认 temperature 1.0、top_p 1.0、min_p 0.005。以所导出核心的采样范围为准 |
 
 若启动失败，依次核对模块路径、P2P、可用显存、主机内存及锁页限制、签名文件和核心完整性。导出或运行前检查 `ulimit -Hn` 至少为 65536。出现 CUDA 错误或 Xid 时停止压测，保留内核日志和设备编号，先排除设备状态异常，再验证基线。
+
+### 回退到 multiD2
+
+先等请求排空，停止前台进程。恢复之前的 PATH，在原状态目录运行 `./nemo.sh run "$NEMO_STATE/production/multiD2/model.safetensors" reserved`。不要原位覆盖 LA15 或删除被引用的权重。旧启动命令启动成功后，核对 `/v1/models` 并做一次短问答。
 
 ## 仅升级运行时
 
@@ -146,7 +169,7 @@ flare inspect "$CORE" --config "$NEMO_STATE/config.toml" \
   --trust-store "$NEMO_STATE/trust.toml" --json >/dev/null
 ```
 
-上述命令不启动第二个服务。检查源码树摘要与 sources.lock 一致。确认旧进程的活动、排队及 HTTP 在途请求都为零，再用 Ctrl+C 或 SIGTERM 停止，确认 GPU 和端口释放，执行 `./nemo.sh run "$CORE" reserved`。在新终端重启也需恢复 NEMO_STATE、CORE、CUDA_VISIBLE_DEVICES 和 PATH。不要只依据 `flare --version` 判断补丁，固定源码的版本号可能为 0.0.0。需要退回时排空、停服，将旧引擎目录置于 PATH 最前，再用相同配置和核心启动。若 inspect 报格式或签名不符，先停在旧版，核对来源和密钥，不能绕过校验。
+上述命令不启动第二个服务。对照 `scripts/prepare_runtime.sh` 中的 expected 核对 `git -C "$WORK/runtime" write-tree`。确认旧进程的活动、排队及 HTTP 在途请求都为零，再用 Ctrl+C 或 SIGTERM 停止，确认 GPU 和端口释放，执行 `./nemo.sh run "$CORE" reserved`。在新终端重启也需恢复 NEMO_STATE、CORE、CUDA_VISIBLE_DEVICES 和 PATH。不要只依据 `flare --version` 判断补丁，固定源码的版本号可能为 0.0.0。需要退回时排空、停服，将旧引擎目录置于 PATH 最前，再用相同配置和核心启动。若 inspect 报格式或签名不符，先停在旧版，核对来源和密钥，不能绕过校验。
 
 ## 验收缓存和工具调用
 
@@ -163,15 +186,19 @@ python3 check_cache.py --lanes 8
 
 ## 公开代码的验证范围
 
+LA15 复核使用已有的双卡 multiD2 基础图，无 DUO。两卡分别完成 scratch 和 LA15 重建，每张满块图 7,552 个节点、10,951 条依赖边。重新编译的融合与打分内核反汇编和参考实现一致。新服务端完成离线 inspect。错误发布者的重建请求被拒绝。本次未在空白双卡机器重新执行全量导出、八路请求与驱动压力测试。
+
+### 早期版本验证
+
 固定源码树已在空工作目录准备并重复校验。Flare CLI 和 Heliopause 已编译，临时开发签名验证通过。用编译出的 CLI 执行 inspect，能读取双卡原版及定制版的签名核心。原始快照接入测试核对了 4 个分片和 60,861 个索引项。没有在公开版本上重新执行 GPU 导出、三阶段改图、八路推理和驱动压力测试全流程。
 
 在 sm89-nemochonk 目录运行以下检查。完整 Helios 测试需要额外的模型模板，参见[仓库测试说明](../AGENTS.md#build-run-and-test)。单元测试不能证明某个驱动版本不会再出现 Xid。
 
 ```bash
 python3 -m unittest test_profile
-./prepare.sh "$WORK" inference
-for test in near_cut_reserves_suffix material_admission_preserves_the_chunk_and_adds_a_near_cut host_copy_drain_requires_positive_confirmation; do
-  cargo test --locked --release --manifest-path "$WORK/inference/helios/Cargo.toml" \
+./scripts/prepare_runtime.sh "$WORK/runtime"
+for test in near_cut_reserves_suffix nemo_tool_anchor_preserves_near2_and_releases_the_guard host_copy_drain_requires_positive_confirmation; do
+  cargo test --locked --release --manifest-path "$WORK/runtime/helios/Cargo.toml" \
     --features runtime-core,server --target-dir "$WORK/target" --lib "$test" || exit 1
 done
 ```

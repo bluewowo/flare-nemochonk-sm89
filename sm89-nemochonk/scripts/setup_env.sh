@@ -15,7 +15,7 @@ export BUILD_NIXL_EP=0 BUILD_NCCL_EP=0
 uv pip install --index-url https://download.pytorch.org/whl/cu132 \
     torch==2.14.1+cu132 torchvision==0.29.1+cu132
 uv pip install --extra-index-url https://download.pytorch.org/whl/cu132 \
-    "$work/inference/heliopause" -e "$work/inference[prepare]" \
+    triton==3.8.0 "$work/inference/heliopause" -e "$work/inference[prepare]" \
     -e "$work/flashinfer[b12x]" -e "$work/recipes"
 python "$profile/scripts/check_signing.py"
 mkdir -p "$work/proto"
